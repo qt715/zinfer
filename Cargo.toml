@@ -1,0 +1,71 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["sxlvia <212748636+qt715@users.noreply.github.com>"]
+repository = "https://github.com/qt715/zenfer"
+keywords = ["llm", "inference", "cuda", "rust", "hua-35b"]
+categories = ["science", "command-line-utilities"]
+
+[package]
+name = "zenfer"
+description = "Native Rust + CUDA (sm_120) inference engine for Hua-35B (Qwen4-35B-A3B-UpLoop) — spiritual successor to WARP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+build = "build.rs"
+
+[lib]
+name = "zenfer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zenfer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive", "env"] }
+crossbeam-channel = "0.5"
+half = "2.7.1"
+llguidance = "1.9.1"
+memmap2 = "0.9.12"
+parking_lot = "0.12"
+rand = { version = "0.9", features = ["small_rng"] }
+regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+safetensors = "0.8.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tokenizers = "0.21.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio-stream = "0.1"
+toktrie = "1.9.1"
+toktrie_hf_tokenizers = "1.9.1"
+tower-http = { version = "0.6", features = ["cors"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+opt-level = 3
+codegen-units = 16
+lto = "thin"
+debug = false
+
+[profile.test]
+opt-level = 2

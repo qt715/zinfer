@@ -1,0 +1,10 @@
+/target
+__pycache__/
+*.pyc
+*.pyo
+*.gguf
+*.safetensors
+*.sqlite
+*.db
+*.log
+.DS_Store
