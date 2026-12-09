@@ -14,9 +14,9 @@ pub struct ModelAlias {
 }
 
 pub const MODEL_ALIASES: &[ModelAlias] = &[
-    ModelAlias { id: "hua-35b", name: "Hua-35B", loops: HUA35B_MAX_LOOPS, context_window: 262144 },
-    ModelAlias { id: "hua-35b-fast", name: "Hua-35B Fast", loops: 1, context_window: 262144 },
-    ModelAlias { id: "hua-35b-deep", name: "Hua-35B Deep", loops: 3, context_window: 262144 },
+    ModelAlias { id: "hua-35b", name: "Hua-35B", loops: HUA35B_MAX_LOOPS, context_window: 1_048_576 },
+    ModelAlias { id: "hua-35b-fast", name: "Hua-35B Fast", loops: 1, context_window: 1_048_576 },
+    ModelAlias { id: "hua-35b-deep", name: "Hua-35B Deep", loops: 3, context_window: 1_048_576 },
 ];
 
 #[derive(Debug, Clone, Default, PartialEq)]

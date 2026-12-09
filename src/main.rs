@@ -44,18 +44,18 @@ struct EngineArgs {
     /// Refuse to start unless the GPU sits on this PCI bus id.
     #[arg(long)]
     require_pci: Option<String>,
-    #[arg(long, default_value = "q8", value_parser = parse_kv)]
+    #[arg(long, default_value = "sealkv3", value_parser = parse_kv)]
     kv_dtype: KvDtype,
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 1)]
     max_seqs: usize,
-    #[arg(long, default_value_t = 131_072)]
+    #[arg(long, default_value_t = 1_048_576)]
     max_ctx: usize,
     /// Tokens per forward (prefill chunk).
     #[arg(long, default_value_t = 512)]
     max_tokens: usize,
-    #[arg(long, default_value_t = 262_144)]
+    #[arg(long, default_value_t = 1_048_576)]
     kv_pool_tokens: usize,
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 1)]
     gpu_ckpts: usize,
     #[arg(long, default_value_t = 16)]
     cpu_ckpts: usize,
@@ -86,7 +86,7 @@ struct ServeArgs {
     default_loops: Option<usize>,
     #[arg(long, default_value = "off", value_parser = parse_halt)]
     halt_mode: HaltMode,
-    #[arg(long, default_value = "off", value_parser = parse_spec)]
+    #[arg(long, default_value = "mtp", value_parser = parse_spec)]
     spec_mode: SpecMode,
     #[arg(long, default_value_t = 256)]
     prefill_chunk: usize,

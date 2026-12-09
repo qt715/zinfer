@@ -88,17 +88,17 @@ Recipes:
 # Validate bundle geometry, loop schedule, and cache slot map
 ./target/release/zenfer inspect --bundle /path/to/Hua-35B-zenfer
 
-# Serve standard 131K Q8 KV with zero-rerun MTP-3 speculative decoding
+# Default 24 GiB recipe: full 1M (1,048,576) context with SealKV BMS-16 + zero-rerun MTP-3
+# (defaults: --kv-dtype sealkv3 --max-ctx 1048576 --kv-pool-tokens 1048576 --max-seqs 1 --gpu-ckpts 1 --spec-mode mtp)
 ./target/release/zenfer serve \
   --bundle /path/to/Hua-35B-zenfer \
-  --kv-dtype q8 --max-ctx 131072 --kv-pool-tokens 131072 \
-  --spec-mode mtp --host 127.0.0.1 --port 8089
+  --host 127.0.0.1 --port 8089
 
-# Serve full 1M (1,048,576) context inside 24 GiB VRAM with SealKV BMS-16
+# Optional multi-sequence 131K Q8 KV recipe (21.18 GiB VRAM, higher multi-slot concurrency)
 ./target/release/zenfer serve \
   --bundle /path/to/Hua-35B-zenfer \
-  --kv-dtype sealkv3 --max-seqs 1 --gpu-ckpts 1 \
-  --max-ctx 1048576 --kv-pool-tokens 1048576 \
+  --kv-dtype q8 --max-seqs 4 --gpu-ckpts 4 \
+  --max-ctx 131072 --kv-pool-tokens 131072 \
   --spec-mode mtp --host 127.0.0.1 --port 8089
 ```
 
