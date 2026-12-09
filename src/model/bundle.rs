@@ -269,7 +269,14 @@ impl Bundle {
                     check(&self.loop_tensor(name)?, TensorDtype::F32, &shape)?;
                 }
                 if lp.mode == LoopMode::Block || self.loops.index.keys().any(|k| k.starts_with("loop_attn_res.")) {
-                    for (name, shape) in loop_shapes(a, lp, true) {
+                    let q = self.loop_tensor("loop_attn_res.loop_queries")?;
+                    let ar_loops = q.shape.first().copied().unwrap_or(0);
+                    ensure!(
+                        ar_loops >= lp.max_loops,
+                        "loop_attn_res.loop_queries holds {ar_loops} passes, need at least max_loops {}",
+                        lp.max_loops
+                    );
+                    for (name, shape) in loop_attn_res_shapes(a, ar_loops) {
                         check(&self.loop_tensor(name)?, TensorDtype::F32, &shape)?;
                     }
                 }
@@ -396,18 +403,22 @@ fn expected_dense(a: &ArchConfig) -> Vec<DenseSpec> {
     }
     v
 }
+fn loop_attn_res_shapes(a: &ArchConfig, r: usize) -> Vec<(&'static str, Vec<usize>)> {
+    let (d, hc) = (a.hidden_size, a.hc_count);
+    vec![
+        ("loop_attn_res.depth_norm_w", vec![d]),
+        ("loop_attn_res.depth_norm_b", vec![d]),
+        ("loop_attn_res.loop_queries", vec![r, hc, d]),
+        ("loop_attn_res.loop_depth_bias", vec![r, r + 1, hc]),
+        ("loop_attn_res.coda_query", vec![hc, d]),
+        ("loop_attn_res.coda_depth_bias", vec![r + 1, hc]),
+    ]
+}
 fn loop_shapes(a: &ArchConfig, lp: &LoopConfig, depth: bool) -> Vec<(&'static str, Vec<usize>)> {
-    let (d, hc, m, c, h, r, l) = (a.hidden_size, a.hc_count, lp.cram_slots, lp.cram_classes, lp.energy_hidden, lp.max_loops, lp.core_len());
     if depth {
-        return vec![
-            ("loop_attn_res.depth_norm_w", vec![d]),
-            ("loop_attn_res.depth_norm_b", vec![d]),
-            ("loop_attn_res.loop_queries", vec![r, hc, d]),
-            ("loop_attn_res.loop_depth_bias", vec![r, r + 1, hc]),
-            ("loop_attn_res.coda_query", vec![hc, d]),
-            ("loop_attn_res.coda_depth_bias", vec![r + 1, hc]),
-        ];
+        return loop_attn_res_shapes(a, lp.max_loops);
     }
+    let (d, m, c, h, r, l) = (a.hidden_size, lp.cram_slots, lp.cram_classes, lp.energy_hidden, lp.max_loops, lp.core_len());
     vec![
         ("uploop.theta_attn", vec![l, r.saturating_sub(1).max(1), d]),
         ("uploop.theta_mlp", vec![l, r.saturating_sub(1).max(1), d]),
