@@ -26,14 +26,16 @@ Zero Python runtime overhead. OpenAI-compatible HTTP/SSE server (`/v1/chat/compl
 
 ## Verified Benchmarks & Memory Budgets (1× RTX 5090, `sm_120`, CUDA 13.5)
 
-### Live `Hua-35B` Decode Throughput (Pass 3 Zero-Rerun, `Hua-35B-v1-HQ`, `131K` Q8 KV + PLE + MTP-3)
+### Live `Hua-35B` Decode Throughput & VRAM (RTX 5090, Pass 3 Zero-Rerun & Pass 4 `1M` SealKV)
 
-| Mode | `count60` (tok/s) | `binary_search` Code (tok/s) | Tokens / Step | Warm Startup | Accuracy (`17 × 23`) |
-|---|---:|---:|---:|---:|---|
-| Plain (`--spec-mode off`) | `123.10` | `122.04` | `1.00` | `7.51 s` | `391` |
-| **MTP-3 Zero-Rerun (`--spec-mode mtp`)** | **`184.61`** | **`154.81`** (`+149%` vs rerun) | **`3.28–3.88`** | **`3.00 s`** | `391` |
-
-*(Pass 3/4 `duorate_22gb` `<=22 GiB` and `1M`-context SealKV live throughput runs are in progress and will be added here upon completion.)*
+| Bundle / KV Config | Live `nvidia-smi` VRAM | `count60` (tok/s) | `binary_search` Code (tok/s) | Tokens / Step | Warm Startup | `17 × 23` |
+|---|---:|---:|---:|---:|---:|---|
+| `duorate_w3_w4` · `131K` `q8` · Plain (`off`) | `24.87 GiB` | `123.10` | `122.04` | `1.00` | `7.51 s` | `391` |
+| `duorate_w3_w4` · `131K` `q8` · MTP-3 (`mtp`) | `24.87 GiB` | `184.61` | `154.81` (`+149%` vs rerun) | `3.28–3.88` | `3.00 s` | `391` |
+| `duorate_22gb` · `131K` `q8` · Plain (`off`) | **`21.18 GiB`** | `145.69` | `143.56` | `1.00` | `6.51 s` | `391` |
+| **`duorate_22gb` · `131K` `q8` · MTP-3 (`mtp`)** | **`21.18 GiB`** | **`187.45`** | **`169.05`** | **`3.46–3.76`** | **`2.50 s`** | `391` |
+| **`duorate_22gb` · `1M` (`1,048,576`) `sealkv3` · MTP-3** | **`23.59 GiB`** | **`176.36`** | **`124.38`** | `2.72–3.66` | **`2.51 s`** | `391` |
+| **`duorate_22gb` · `1M` (`1,048,576`) `sealkv2` · MTP-3** | **`22.34 GiB`** | **`179.84`** | **`134.85`** | `3.01–3.71` | **`2.51 s`** | `391` |
 
 ### Exact `1,048,576`-Token (`1M` Context) VRAM Budget (`Hua-35B-UpLoop R=3`, `duorate_22gb`)
 

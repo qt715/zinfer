@@ -22,6 +22,7 @@ Initial standalone release of `zenfer` — native Rust 2024 + CUDA (`sm_120`) in
   - Added native **SealKV BMS-16 (`--kv-dtype sealkv3` and `--kv-dtype sealkv2`)**: block-mean subtraction + warp-register Rademacher-FWHT + 3-bit/2-bit Lloyd-Max bitplane packing on completed 16-token Radix blocks with FP16 sink/tail preservation (`2.67×–2.94×` lower error vs naive uniform quantization).
   - Bounded MTP KV cache to a `4096`-token sliding ring (`< 2 MiB` @ 1M) and tiled QSA scoring in 64-row chunks (`64 MiB` scratch).
   - Verified byte-exact `1M` (`1,048,576`) context VRAM budget for `Hua-35B-UpLoop R=3` + `duorate_22gb`: **`22.376 GiB`** (`sealkv3`) and **`21.126 GiB`** (`sealkv2`).
+  - Verified live RTX 5090 serving on `Hua-35B-P-m4-m7` (`duorate_22gb`): `21.18 GiB` VRAM @ `131K` `q8` (`187.45 / 169.05 tok/s` MTP-3, `2.50 s` warm start), `23.59 GiB` live `nvidia-smi` VRAM @ `1M` `sealkv3` (`176.36 / 124.38 tok/s`), and `22.34 GiB` live VRAM @ `1M` `sealkv2` (`179.84 / 134.85 tok/s`), all exact `17 × 23 = 391`.
 - **Bundle Tooling (`tools/export_zenfer_bundle.py`, `tools/parity_test.py`)**:
   - Added `duorate_22gb`, `duorate_w3_w4`, and `w4_g128` group-128 export recipes and NumPy parity verification (`6.7e-5` max logit diff on plain stack).
 - **Test Suite**: 61/61 passing tests (`50` CPU + `11` live CUDA `gpu_engine` tests).

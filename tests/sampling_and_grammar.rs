@@ -8,9 +8,10 @@ use zenfer::server::{
     openai::*,
 };
 
+mod common;
+
 static TOKENIZER: LazyLock<tokenizers::Tokenizer> = LazyLock::new(|| {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../models/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json");
-    tokenizers::Tokenizer::from_file(path).unwrap()
+    tokenizers::Tokenizer::from_file(common::tokenizer_path()).unwrap()
 });
 
 fn tools() -> Vec<Value> {

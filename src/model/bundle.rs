@@ -561,10 +561,13 @@ pub mod synthetic {
                 put(&mut tensors, format!("{name}.weight"), shape, Dtype::BF16, &values);
                 continue;
             }
-            let w3 = recipe == QuantRecipe::DuoRateW3W4
-                && (name.ends_with("mlp.experts.down")
-                    || (name.ends_with("mlp.experts.gate_up")
-                        && name.split('.').nth(1).and_then(|x| x.parse::<usize>().ok()).is_some_and(|i| (4..36).contains(&i))));
+            let mid_gate_up = name.ends_with("mlp.experts.gate_up")
+                && name.split('.').nth(1).and_then(|x| x.parse::<usize>().ok()).is_some_and(|i| (4..36).contains(&i));
+            let w3 = match recipe {
+                QuantRecipe::DuoRateW3W4 => name.ends_with("mlp.experts.down") || mid_gate_up,
+                QuantRecipe::DuoRate22Gb => mid_gate_up,
+                QuantRecipe::W4G128 => false,
+            };
             let (dtype, data, s) = if w3 {
                 let (q, s) = quant::quantize_w3g128(&values, rows, k);
                 *shape.last_mut().unwrap() = k / 32 * 3;

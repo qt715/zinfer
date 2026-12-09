@@ -350,6 +350,9 @@ pub enum QuantRecipe {
     /// DuoRate: routed-expert `down` and mid-stack expert `gate_up` W3 group-128, the rest W4.
     #[serde(rename = "duorate_w3_w4")]
     DuoRateW3W4,
+    /// DuoRate-22GB: W4 on `mlp.experts.down`, attn, GDN, shared, `lm_head`, MTP; BF16 on HC/PLE; W3 on mid `[4..36)` `gate_up`.
+    #[serde(rename = "duorate_22gb")]
+    DuoRate22Gb,
 }
 
 /// Looped-core execution mode.

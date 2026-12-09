@@ -15,7 +15,23 @@ use zenfer::scheduler::radix::CkptBackend;
 pub const VOCAB: usize = 248_320;
 
 pub fn tokenizer_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json")
+    if let Ok(p) = std::env::var("ZENFER_TEST_TOKENIZER") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return pb;
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "../hua35b/models/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json",
+        "../models/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json",
+    ] {
+        let cand = root.join(rel);
+        if cand.exists() {
+            return cand;
+        }
+    }
+    root.join("../hua35b/models/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json")
 }
 
 static TOKENIZER: LazyLock<Arc<tokenizers::Tokenizer>> =

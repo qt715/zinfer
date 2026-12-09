@@ -12,7 +12,7 @@ It adapts and elevates every proven systems pattern from WARP (paged Q4/Q8/SealK
 ---
 
 ## 2. Exact `Hua-35B` (`Qwen4-35B-A3B`) Architecture Constants
-Verified 1:1 against `../models/Qwen4-35B-A3B/config.json` and `../scripts/tpu_qwen4_jax.py`:
+Verified 1:1 against `../hua35b/models/Qwen4-35B-A3B/config.json` and `../hua35b/scripts/tpu_qwen4_jax.py`:
 
 | Parameter | Value | Notes |
 |---|---:|---|
