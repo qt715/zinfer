@@ -50,6 +50,8 @@ pub struct StepSeq<'a> {
 pub struct StepOptions {
     pub num_loops: usize,
     pub halt_mode: HaltMode,
+    /// None inherits the workspace sidecar setting.
+    pub loop_cd_omega: Option<f32>,
 }
 
 /// Row offsets of each sequence in the forward's logits and token rows.
@@ -104,6 +106,48 @@ pub enum RowResult {
     Candidates(Vec<i32>, Vec<f32>),
 }
 
+/// Raw full-vocabulary target scores, prior to any sampler transforms.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConfidenceStats {
+    pub self_certainty: f32,
+    pub deepconf_top20: f32,
+}
+
+#[derive(Default)]
+struct ConfidenceHistory {
+    count: usize,
+    sum: [f64; 2],
+    window: VecDeque<[f64; 2]>,
+    window_sum: [f64; 2],
+    min_window: Option<[f64; 2]>,
+}
+
+impl ConfidenceHistory {
+    fn push(&mut self, stats: ConfidenceStats) {
+        let x = [stats.self_certainty as f64, stats.deepconf_top20 as f64];
+        self.count += 1;
+        if self.window.len() == 64 {
+            let old = self.window.pop_front().unwrap();
+            for i in 0..2 { self.window_sum[i] -= old[i]; }
+        }
+        self.window.push_back(x);
+        for i in 0..2 { self.sum[i] += x[i]; self.window_sum[i] += x[i]; }
+        if self.window.len() == 64 {
+            let mean = self.window_sum.map(|s| s / 64.);
+            self.min_window = Some(match self.min_window {
+                None => mean, Some(old) => [old[0].min(mean[0]), old[1].min(mean[1])],
+            });
+        }
+    }
+    fn mean(&self, i: usize) -> Option<f64> {
+        (self.count > 0).then(|| self.sum[i] / self.count as f64)
+    }
+    // Short completions use the whole trace; no emitted tokens means null.
+    fn min_mean(&self, i: usize) -> Option<f64> {
+        self.min_window.map(|w| w[i]).or_else(|| self.mean(i))
+    }
+}
+
 /// Everything the batcher needs from a model backend. Logits stay backend-resident between
 /// `forward`/`mtp_*` and `process_logits`.
 pub trait ModelRunner: PoolBackend {
@@ -123,6 +167,9 @@ pub trait ModelRunner: PoolBackend {
     fn can_snapshot(&self) -> bool;
     fn forward(&mut self, seqs: &[StepSeq<'_>], opts: &StepOptions) -> Result<ForwardOut>;
     fn process_logits(&mut self, src: LogitsSource, reqs: &[RowRequest<'_>]) -> Result<Vec<RowResult>>;
+    fn process_logits_with_confidence(&mut self, src: LogitsSource, reqs: &[RowRequest<'_>]) -> Result<Vec<(RowResult, Option<ConfidenceStats>)>> {
+        Ok(self.process_logits(src, reqs)?.into_iter().map(|r| (r, None)).collect())
+    }
     fn mtp_extend(&mut self, seqs: &[MtpSeq<'_>]) -> Result<()>;
     fn mtp_step(&mut self, slots: &[usize], tokens: &[u32], positions: &[usize]) -> Result<()>;
     fn snapshot(&mut self, slot: usize) -> Result<()>;
@@ -167,6 +214,10 @@ pub struct GenResult {
     pub dry_penalized_steps: usize,
     pub spec_drafted: usize,
     pub spec_accepted: usize,
+    pub self_certainty_mean: Option<f64>,
+    pub self_certainty_min_win64: Option<f64>,
+    pub deepconf_mean: Option<f64>,
+    pub deepconf_min_win64: Option<f64>,
 }
 
 impl GenResult {
@@ -188,6 +239,7 @@ pub struct GenRequest {
     pub starts_in_think: bool,
     pub num_loops: usize,
     pub halt_mode: HaltMode,
+    pub loop_cd_omega: Option<f32>,
     pub spec_mode: SpecMode,
     pub max_new_tokens: usize,
     pub params: SamplingParams,
@@ -242,6 +294,8 @@ struct ActiveReq {
     drafts: Vec<u32>,
     spec_drafted: usize,
     spec_accepted: usize,
+    confidence: ConfidenceHistory,
+    pending_confidence: Option<ConfidenceStats>,
     t_submit: Instant,
     t_first_tok: Option<Instant>,
     t_prefill_start: Option<Instant>,
@@ -347,6 +401,8 @@ impl<R: ModelRunner> Worker<R> {
             drafts: Vec::with_capacity(SPEC_DRAFT),
             spec_drafted: 0,
             spec_accepted: 0,
+            confidence: ConfidenceHistory::default(),
+            pending_confidence: None,
             t_submit,
             t_first_tok: None,
             t_prefill_start: None,
@@ -362,7 +418,7 @@ impl<R: ModelRunner> Worker<R> {
     fn finish(&mut self, mut a: ActiveReq, err: Option<String>) {
         if a.slot != usize::MAX {
             if let Err(e) = self.pool.release_slot(a.slot, err.is_none()) {
-                eprintln!("[zenfer] release_slot({}) failed: {e:#}", a.slot);
+                eprintln!("[zinfer] release_slot({}) failed: {e:#}", a.slot);
             }
             a.slot = usize::MAX;
         }
@@ -412,6 +468,10 @@ impl<R: ModelRunner> Worker<R> {
             dry_penalized_steps: a.state.dry_penalized_steps,
             spec_drafted: a.spec_drafted,
             spec_accepted: a.spec_accepted,
+            self_certainty_mean: a.confidence.mean(0),
+            self_certainty_min_win64: a.confidence.min_mean(0),
+            deepconf_mean: a.confidence.mean(1),
+            deepconf_min_win64: a.confidence.min_mean(1),
             generated_ids: std::mem::take(&mut a.generated),
         };
         let _ = a.req.events.send(GenEvent::Done(Box::new(res)));
@@ -423,6 +483,7 @@ impl<R: ModelRunner> Worker<R> {
             a.t_first_tok = Some(Instant::now());
         }
         a.generated.push(tok);
+        if let Some(stats) = a.pending_confidence.take() { a.confidence.push(stats); }
         a.last_tok = tok;
         self.total_tokens_generated += 1;
         let _ = a.req.events.send(GenEvent::Token(tok));
@@ -501,18 +562,26 @@ impl<R: ModelRunner> Worker<R> {
         let mut row_reqs = Vec::new();
         for (i, plan) in self.row_plans.iter().enumerate() {
             match plan {
-                RowPlan::Done(t) => out[i] = *t,
+                RowPlan::Done(t) => {
+                    out[i] = *t;
+                    // Even forced tokens have a raw target distribution.
+                    if src == LogitsSource::Main {
+                        row_reqs.push(RowRequest { row: rows[i], penalties: &[], mask: None, fetch: Fetch::Argmax });
+                    }
+                }
                 RowPlan::Device { mask, fetch } => {
                     row_reqs.push(RowRequest { row: rows[i], penalties: &reqs[i].penalties, mask: mask.as_ref().map(|v| v.as_slice()), fetch: *fetch });
                 }
                 RowPlan::Cpu => {}
             }
         }
-        let results = if row_reqs.is_empty() { Vec::new() } else { self.pool.backend.process_logits(src, &row_reqs)? };
+        let results = if row_reqs.is_empty() { Vec::new() } else { self.pool.backend.process_logits_with_confidence(src, &row_reqs)? };
         drop(row_reqs);
-        let dev_idx = self.row_plans.iter().enumerate().filter_map(|(i, p)| matches!(p, RowPlan::Device { .. }).then_some(i));
-        for (i, r) in dev_idx.zip(results) {
+        let dev_idx = self.row_plans.iter().enumerate().filter_map(|(i, p)| (matches!(p, RowPlan::Device { .. }) || (src == LogitsSource::Main && matches!(p, RowPlan::Done(_)))).then_some(i));
+        for (i, (r, confidence)) in dev_idx.zip(results) {
             let a = &mut *reqs[i];
+            a.pending_confidence = confidence;
+            if matches!(self.row_plans[i], RowPlan::Done(_)) { continue; }
             out[i] = match r {
                 RowResult::Token(t) => t,
                 RowResult::Candidates(ids, vals) => sample_from_topk_candidates(&ids, &vals, &a.req.params, &mut a.state, &mut a.rng),
@@ -533,10 +602,11 @@ impl<R: ModelRunner> Worker<R> {
     /// Full-vocabulary CPU fallback: fetch the raw row through a top-V device fetch, then mask + sample on the host.
     fn sample_cpu(&mut self, src: LogitsSource, a: &mut ActiveReq, row: usize) -> Result<u32> {
         let v = self.pool.backend.vocab_size().min(MAX_GPU_TOPK);
-        let res = self.pool.backend.process_logits(src, &[RowRequest { row, penalties: &[], mask: None, fetch: Fetch::TopK(v) }])?;
-        let RowResult::Candidates(ids, vals) = res.into_iter().next().ok_or_else(|| anyhow!("no logits row"))? else {
+        let res = self.pool.backend.process_logits_with_confidence(src, &[RowRequest { row, penalties: &[], mask: None, fetch: Fetch::TopK(v) }])?;
+        let (RowResult::Candidates(ids, vals), confidence) = res.into_iter().next().ok_or_else(|| anyhow!("no logits row"))? else {
             bail!("unexpected fetch result");
         };
+        a.pending_confidence = confidence;
         let vocab = self.pool.backend.vocab_size();
         self.cpu_logits.resize(vocab, f32::NEG_INFINITY);
         self.cpu_logits.fill(f32::NEG_INFINITY);
@@ -1113,7 +1183,7 @@ impl<R: ModelRunner> Worker<R> {
         match self.pool.backend.apply_wsp(&state) {
             Ok(()) => self.wsp_applied = state.version,
             Err(e) => {
-                eprintln!("[zenfer] WSP upload of version {} failed: {e:#}", state.version);
+                eprintln!("[zinfer] WSP upload of version {} failed: {e:#}", state.version);
                 self.wsp_applied = state.version;
             }
         }
@@ -1193,7 +1263,7 @@ impl BatcherHandle {
     {
         let (tx, rx) = unbounded::<WorkerMsg>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<Value>>();
-        let thread = std::thread::Builder::new().name("zenfer-gpu-worker".into()).spawn(move || {
+        let thread = std::thread::Builder::new().name("zinfer-gpu-worker".into()).spawn(move || {
             let built = make_runner().map(|runner| {
                 let (max_seqs, max_seq_len, blocks) = (runner.max_seqs(), runner.max_seq_len(), runner.kv_blocks());
                 let (gpu_ckpts, cpu_ckpts) = runner.ckpt_capacity();
@@ -1260,5 +1330,28 @@ impl BatcherHandle {
 impl Drop for BatcherHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConfidenceHistory, ConfidenceStats};
+
+    #[test]
+    fn confidence_window_tracks_independent_minima_and_short_trace() {
+        let mut h = ConfidenceHistory::default();
+        assert_eq!(h.mean(0), None);
+        assert_eq!(h.min_mean(1), None);
+        for i in 0..80 {
+            h.push(ConfidenceStats { self_certainty: i as f32, deepconf_top20: (80-i) as f32 });
+            if i == 2 {
+                assert_eq!(h.min_mean(0), Some(1.));
+                assert_eq!(h.min_mean(1), Some(79.));
+            }
+        }
+        assert_eq!(h.mean(0), Some(39.5));
+        assert_eq!(h.mean(1), Some(40.5));
+        assert_eq!(h.min_mean(0), Some(31.5)); // first window
+        assert_eq!(h.min_mean(1), Some(32.5)); // final window
     }
 }

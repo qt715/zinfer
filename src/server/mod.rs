@@ -102,7 +102,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Response {
     axum::Json(json!({
         "status": "ok",
         "model": st.cfg.model_name,
-        "engine": "zenfer-native-rust-cuda",
+        "engine": "zinfer-native-rust-cuda",
         "max_ctx": st.cfg.max_ctx,
         "default_loops": st.cfg.default_loops,
         "max_loops": st.cfg.max_loops,
@@ -125,7 +125,7 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
     let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
     let mut out = String::new();
     let mut line = |name: &str, help: &str, kind: &str, v: f64| {
-        out.push_str(&format!("# HELP zenfer_{name} {help}\n# TYPE zenfer_{name} {kind}\nzenfer_{name} {v}\n"));
+        out.push_str(&format!("# HELP zinfer_{name} {help}\n# TYPE zinfer_{name} {kind}\nzinfer_{name} {v}\n"));
     };
     let ld = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64;
     line("requests_total", "Chat completion requests", "counter", ld(&m.requests));
@@ -149,7 +149,7 @@ async fn list_models(State(st): State<Arc<AppState>>) -> Response {
     if !ids.contains(&st.cfg.model_name) {
         ids.insert(0, st.cfg.model_name.clone());
     }
-    let data: Vec<Value> = ids.iter().map(|id| json!({"id": id, "object": "model", "created": now, "owned_by": "zenfer"})).collect();
+    let data: Vec<Value> = ids.iter().map(|id| json!({"id": id, "object": "model", "created": now, "owned_by": "zinfer"})).collect();
     axum::Json(json!({"object": "list", "data": data})).into_response()
 }
 
@@ -411,7 +411,7 @@ fn usage_json(res: &GenResult) -> Value {
     })
 }
 
-fn zenfer_metrics(res: &GenResult) -> Value {
+fn zinfer_metrics(res: &GenResult) -> Value {
     json!({
         "loops_executed": res.loops_executed,
         "halt_mode": res.halt_mode,
@@ -427,6 +427,10 @@ fn zenfer_metrics(res: &GenResult) -> Value {
         "think_budget_hit": res.think_budget_hit,
         "grammar_jump_tokens": res.grammar_jump_tokens,
         "dry_penalized_steps": res.dry_penalized_steps,
+        "self_certainty_mean": res.self_certainty_mean,
+        "self_certainty_min_win64": res.self_certainty_min_win64,
+        "deepconf_mean": res.deepconf_mean,
+        "deepconf_min_win64": res.deepconf_min_win64,
     })
 }
 
@@ -532,6 +536,7 @@ async fn chat_inner(st: Arc<AppState>, body: Bytes) -> Response {
         starts_in_think: prep.starts_in_think,
         num_loops,
         halt_mode,
+        loop_cd_omega: req.extra.loop_cd_omega,
         spec_mode,
         max_new_tokens: clamp_max_new_tokens(req.max_tokens, st.cfg.max_ctx, prompt_len),
         params,
@@ -580,7 +585,7 @@ async fn chat_inner(st: Arc<AppState>, body: Bytes) -> Response {
             "choices": [{"index": 0, "message": Value::Object(msg), "finish_reason": finish_reason(res.hit_max_tokens, !calls.is_empty())}],
             "usage": usage_json(&res),
             "timings": format_timings(res.prompt_tokens, res.completion_tokens, res.ttft_s * 1000.0, res.decode_tok_s, res.prefill_tok_s, res.cached_tokens),
-            "zenfer_metrics": zenfer_metrics(&res),
+            "zinfer_metrics": zinfer_metrics(&res),
         }))
         .into_response();
     }
@@ -654,7 +659,7 @@ async fn chat_inner(st: Arc<AppState>, body: Bytes) -> Response {
                         "model": model,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason(res.hit_max_tokens, !parser.emitted_tool_calls.is_empty())}],
                         "usage": usage_json(&res),
-                        "zenfer_metrics": zenfer_metrics(&res),
+                        "zinfer_metrics": zinfer_metrics(&res),
                     });
                     s.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
                     let _ = out_tx.send(Ok(Bytes::from(s))).await;

@@ -1,4 +1,4 @@
-#include "zenfer_kernels.h"
+#include "zinfer_kernels.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

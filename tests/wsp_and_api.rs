@@ -1,7 +1,7 @@
 // WSP state machine
 mod wsp {
     use serde_json::json;
-    use zenfer::model::wsp::{Steering, WspEngine, WspError, WspGuard, WspState, k_eff_from_raw};
+    use zinfer::model::wsp::{Steering, WspEngine, WspError, WspGuard, WspState, k_eff_from_raw};
 
     fn guard() -> WspGuard {
         WspGuard { max_abs: 2.0, max_rel_change: 0.5, max_rank: 2, max_alpha: 1.5, max_snapshots: 2 }
@@ -162,7 +162,7 @@ mod wsp {
 // SQLite persistence
 mod persistence {
     use serde_json::json;
-    use zenfer::server::persistence::{Store, fnmatch};
+    use zinfer::server::persistence::{Store, fnmatch};
 
     #[test]
     fn preferences_match_globs_and_update_counts() {
@@ -259,12 +259,12 @@ mod http {
     use serde_json::{Value, json};
     use std::sync::Arc;
     use tower::ServiceExt;
-    use zenfer::model::arch::{HaltMode, SpecMode};
-    use zenfer::model::wsp::{SharedWsp, WspEngine, WspGuard, WspState, k_eff_from_raw};
-    use zenfer::sampling::SpecialTokenIds;
-    use zenfer::scheduler::batcher::{BatcherConfig, BatcherHandle};
-    use zenfer::server::persistence::Store;
-    use zenfer::server::{self, AppState, ServerConfig};
+    use zinfer::model::arch::{HaltMode, SpecMode};
+    use zinfer::model::wsp::{SharedWsp, WspEngine, WspGuard, WspState, k_eff_from_raw};
+    use zinfer::sampling::SpecialTokenIds;
+    use zinfer::scheduler::batcher::{BatcherConfig, BatcherHandle};
+    use zinfer::server::persistence::Store;
+    use zinfer::server::{self, AppState, ServerConfig};
 
     const REPLY: &str = "<tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
 
@@ -339,8 +339,8 @@ mod http {
         let (s, b) = call(&st, "GET", "/metrics", None).await;
         assert_eq!(s, StatusCode::OK);
         let text = String::from_utf8(b).unwrap();
-        assert!(text.contains("zenfer_requests_total 1"), "{text}");
-        assert!(text.contains("# TYPE zenfer_completion_tokens_total counter"));
+        assert!(text.contains("zinfer_requests_total 1"), "{text}");
+        assert!(text.contains("# TYPE zinfer_completion_tokens_total counter"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

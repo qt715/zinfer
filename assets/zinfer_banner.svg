@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-labelledby="title desc">
+  <title id="title">Zinfer</title>
+  <desc id="desc">A radiant Cherenkov-blue Z racing ahead of cyan light trails, paired with a white infer wordmark on technical slate.</desc>
+  <defs>
+    <linearGradient id="slate" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#1e293b"/>
+      <stop offset="1" stop-color="#0f172a"/>
+    </linearGradient>
+    <radialGradient id="halo" gradientTransform="translate(.35 .45) scale(.55 .8)">
+      <stop stop-color="#0ea5e9" stop-opacity=".14"/>
+      <stop offset="1" stop-color="#0ea5e9" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#94a3b8" stroke-width=".5" opacity=".15"/>
+    </pattern>
+    <linearGradient id="blue" x1="0" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#a5f3fc"/>
+      <stop offset=".36" stop-color="#00d4ff"/>
+      <stop offset="1" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="trail">
+      <stop stop-color="#0ea5e9" stop-opacity="0"/>
+      <stop offset=".55" stop-color="#0ea5e9" stop-opacity=".52"/>
+      <stop offset="1" stop-color="#67e8f9"/>
+    </linearGradient>
+    <linearGradient id="rail">
+      <stop stop-color="#38bdf8" stop-opacity="0"/>
+      <stop offset=".5" stop-color="#38bdf8" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="cherenkov" x="-.5" y="-.5" width="2" height="2">
+      <feGaussianBlur stdDeviation="11"/>
+    </filter>
+    <filter id="ion" x="-.3" y="-.5" width="1.6" height="2">
+      <feGaussianBlur stdDeviation="3.2"/>
+    </filter>
+    <path id="z" d="M373 80H536L524 109 410 195H520L507 225H341L353 195 467 110H360Z"/>
+  </defs>
+  <path d="M0 0H1280V360H0Z" fill="url(#slate)"/>
+  <path d="M0 0H1280V360H0Z" fill="url(#grid)"/>
+  <path d="M0 0H1280V360H0Z" fill="url(#halo)"/>
+  <rect x="13.5" y="13.5" width="1253" height="333" rx="2" fill="none" stroke="#64748b" stroke-opacity=".38"/>
+  <g fill="none" stroke="#38bdf8" stroke-width="1.5" opacity=".7">
+    <path d="M14 48V14H64M1216 14H1266V48M14 312V346H64M1216 346H1266V312"/>
+    <path d="M25 26H38M1242 334H1255" opacity=".65"/>
+  </g>
+  <path d="M132 24H1148M132 336H1148" stroke="url(#rail)" fill="none"/>
+  <g fill="url(#trail)">
+    <path d="M151 94 373 90 369 97Z" opacity=".65"/>
+    <path d="M109 118 361 112 358 118Z"/>
+    <path d="M205 139 417 135 408 142Z" opacity=".82"/>
+    <path d="M87 168 394 161 385 168Z"/>
+    <path d="M176 192 357 187 352 195Z" opacity=".9"/>
+    <path d="M128 215 347 210 342 220Z"/>
+    <path d="M219 233 334 231 330 235Z" opacity=".48"/>
+  </g>
+  <g fill="#00d4ff" opacity=".62" filter="url(#ion)">
+    <path d="M109 118 361 112 358 118ZM87 168 394 161 385 168ZM128 215 347 210 342 220Z"/>
+  </g>
+  <use href="#z" fill="#00d4ff" opacity=".7" filter="url(#cherenkov)"/>
+  <use href="#z" fill="#00d4ff" opacity=".85" filter="url(#ion)"/>
+  <use href="#z" fill="url(#blue)" stroke="#8ce6ff" stroke-opacity=".75" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M373 80H536L534 85H372Z" fill="#e0faff" opacity=".9"/>
+  <!-- Custom geometric outlines keep the wordmark independent of installed fonts. -->
+  <g fill="#f8fafc">
+    <path d="M548 86H572V107H548ZM548 122H572V225H548Z"/>
+    <path d="M592 122H615V134Q628 120 647 120C671 120 683 136 683 161V225H659V164C659 149 652 142 640 142C626 142 616 152 616 167V225H592Z"/>
+    <path d="M712 144H696V122H712V112C712 91 726 80 749 80H769V102H753C741 102 736 106 736 115V122H763V144H736V225H712Z"/>
+    <path fill-rule="evenodd" d="M817 119C848 119 865 142 865 171V183H789C792 199 803 207 820 207C833 207 845 203 856 197V220C845 225 833 228 818 228C785 228 765 207 765 174C765 141 786 119 817 119ZM789 164H842C840 149 831 139 817 139C802 139 793 149 789 164Z"/>
+    <path d="M883 122H906V137C915 125 927 120 945 120V145H936C917 145 907 156 907 178V225H883Z"/>
+  </g>
+  <path d="M338 257H945" stroke="url(#rail)"/>
+  <text x="640" y="290" text-anchor="middle" fill="#cbd5e1" font-family="Noto Sans Mono, monospace" font-size="14" font-weight="500" letter-spacing="1.25">NATIVE RUST + CUDA SM_120 · 1M SEALKV-3 · ADAPTIVE LOOPED REASONING</text>
+  <g fill="#38bdf8" opacity=".7">
+    <path d="M31 180H38V181H31ZM31 168H35V169H31ZM31 192H35V193H31ZM1242 180H1249V181H1242ZM1245 168H1249V169H1245ZM1245 192H1249V193H1245Z"/>
+  </g>
+</svg>

@@ -1,22 +1,22 @@
-//! `zenfer` CLI: `serve` (OpenAI-compatible daemon), `dump-logits` (parity tooling) and
+//! `zinfer` CLI: `serve` (OpenAI-compatible daemon), `dump-logits` (parity tooling) and
 //! `inspect` (bundle validation / geometry report).
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use zenfer::cuda::runtime::select_device;
-use zenfer::model::arch::{HaltMode, SlotMap, SpecMode, layer_schedule};
-use zenfer::model::bundle::Bundle;
-use zenfer::model::engine::{Engine, EngineConfig, KvDtype};
-use zenfer::model::wsp::{SharedWsp, WspEngine, WspGuard, WspState, k_eff_from_raw};
-use zenfer::sampling::{ToolGrammarRegistry, build_tok_env};
-use zenfer::scheduler::batcher::{BatcherConfig, BatcherHandle, StepOptions, StepSeq};
-use zenfer::server::persistence::Store;
-use zenfer::server::{self, ServerConfig};
+use zinfer::cuda::runtime::select_device;
+use zinfer::model::arch::{HaltMode, SlotMap, SpecMode, layer_schedule};
+use zinfer::model::bundle::Bundle;
+use zinfer::model::engine::{Engine, EngineConfig, KvDtype};
+use zinfer::model::wsp::{SharedWsp, WspEngine, WspGuard, WspState, k_eff_from_raw};
+use zinfer::sampling::{ToolGrammarRegistry, build_tok_env};
+use zinfer::scheduler::batcher::{BatcherConfig, BatcherHandle, StepOptions, StepSeq};
+use zinfer::server::persistence::Store;
+use zinfer::server::{self, ServerConfig};
 
 #[derive(Parser)]
-#[command(name = "zenfer", version, about = "Native Rust + CUDA inference engine for Hua-35B (Qwen4-35B-A3B-UpLoop)")]
+#[command(name = "zinfer", version, about = "Native Rust + CUDA inference engine for Hua-35B (Qwen4-35B-A3B-UpLoop)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Command,
@@ -37,7 +37,7 @@ enum Command {
 
 #[derive(Args, Clone)]
 struct EngineArgs {
-    #[arg(long, env = "ZENFER_BUNDLE")]
+    #[arg(long, env = "ZINFER_BUNDLE")]
     bundle: PathBuf,
     #[arg(long, default_value_t = 0, env = "ZENFER_GPU")]
     gpu: i32,
@@ -80,7 +80,7 @@ struct ServeArgs {
     #[arg(long)]
     tokenizer: Option<PathBuf>,
     /// SQLite store for preferences, playbook and the WSP audit log.
-    #[arg(long, env = "ZENFER_DB")]
+    #[arg(long, env = "ZINFER_DB")]
     db: Option<PathBuf>,
     #[arg(long)]
     default_loops: Option<usize>,
@@ -132,7 +132,7 @@ impl EngineArgs {
             max_seqs: self.max_seqs,
             max_seq_len: self.max_ctx,
             max_tokens: self.max_tokens,
-            max_logit_rows: (self.max_seqs * (zenfer::scheduler::batcher::SPEC_DRAFT + 1)).min(self.max_tokens),
+            max_logit_rows: (self.max_seqs * (zinfer::scheduler::batcher::SPEC_DRAFT + 1)).min(self.max_tokens),
             kv_dtype: self.kv_dtype,
             kv_pool_tokens: self.kv_pool_tokens,
             gpu_ckpts: self.gpu_ckpts.max(1),
@@ -146,7 +146,7 @@ impl EngineArgs {
     fn load(&self, spec: bool) -> Result<Engine> {
         let dev = select_device(self.gpu, self.require_pci.as_deref())?;
         eprintln!(
-            "[zenfer] GPU {} ({}, {} SMs, {:.1} GiB free)",
+            "[zinfer] GPU {} ({}, {} SMs, {:.1} GiB free)",
             dev.index,
             dev.pci_bus_id,
             dev.sm_count,
@@ -182,7 +182,7 @@ fn serve(args: ServeArgs) -> Result<()> {
     let tok_path = tokenizer_path(&args, &bundle)?;
     let tokenizer =
         Arc::new(tokenizers::Tokenizer::from_file(&tok_path).map_err(|e| anyhow::anyhow!("loading {}: {e}", tok_path.display()))?);
-    let specials = zenfer::sampling::SpecialTokenIds::from_tokenizer(&tokenizer);
+    let specials = zinfer::sampling::SpecialTokenIds::from_tokenizer(&tokenizer);
     let registry = match specials.tool_call_end {
         Some(tce) => {
             let env = build_tok_env((*tokenizer).clone(), tce, arch.vocab_size)?;
@@ -208,7 +208,7 @@ fn serve(args: ServeArgs) -> Result<()> {
         stop_ids,
         wsp.clone(),
     )?;
-    eprintln!("[zenfer] engine ready: {}", batcher.info);
+    eprintln!("[zinfer] engine ready: {}", batcher.info);
     let cfg = ServerConfig {
         model_name: args.model_name.clone(),
         max_ctx: args.engine.max_ctx,
@@ -222,7 +222,7 @@ fn serve(args: ServeArgs) -> Result<()> {
     rt.block_on(async move {
         let addr = format!("{}:{}", args.host, args.port);
         let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;
-        eprintln!("[zenfer] listening on http://{addr}");
+        eprintln!("[zinfer] listening on http://{addr}");
         axum::serve(listener, server::router(state))
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
@@ -265,19 +265,19 @@ fn dump_logits(args: DumpArgs) -> Result<()> {
     cfg.max_seq_len = cfg.max_seq_len.max(args.tokens.len() + 16);
     cfg.max_logit_rows = if args.all_rows { args.tokens.len() } else { 1 };
     let dev = select_device(ea.gpu, ea.require_pci.as_deref())?;
-    eprintln!("[zenfer] GPU {} ({})", dev.index, dev.pci_bus_id);
+    eprintln!("[zinfer] GPU {} ({})", dev.index, dev.pci_bus_id);
     let bundle = Bundle::open(&ea.bundle)?;
     let mut engine = Engine::load(&bundle, cfg)?;
     let blocks: Vec<u32> = (0..(args.tokens.len().div_ceil(16)) as u32).collect();
-    zenfer::scheduler::pool::PoolBackend::set_block_table(&mut engine, 0, 0, &blocks)?;
-    zenfer::scheduler::pool::PoolBackend::zero_recurrent(&mut engine, 0)?;
+    zinfer::scheduler::pool::PoolBackend::set_block_table(&mut engine, 0, 0, &blocks)?;
+    zinfer::scheduler::pool::PoolBackend::zero_recurrent(&mut engine, 0)?;
     let num_loops = args.num_loops.unwrap_or_else(|| engine.loop_cfg.as_ref().map_or(1, |l| l.loop_steps));
     let seqs = [StepSeq { slot: 0, tokens: &args.tokens, start_pos: 0, prev: &[], all_logits: args.all_rows }];
     engine.forward_seqs(&seqs, &StepOptions { num_loops, halt_mode: args.halt_mode })?;
     let logits = engine.logits_to_host()?;
     let rows = if args.all_rows { args.tokens.len() } else { 1 };
     write_npy(&args.out, &[rows, engine.arch.vocab_size], &logits)?;
-    eprintln!("[zenfer] wrote {} ([{rows}, {}] float32)", args.out.display(), engine.arch.vocab_size);
+    eprintln!("[zinfer] wrote {} ([{rows}, {}] float32)", args.out.display(), engine.arch.vocab_size);
     Ok(())
 }
 

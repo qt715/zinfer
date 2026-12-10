@@ -1,4 +1,4 @@
-#include "zenfer_kernels.h"
+#include "zinfer_kernels.h"
 
 #include <climits>
 #include <cmath>
@@ -405,6 +405,43 @@ static __global__ void sample_topk_kernel(const int32_t* ids, const float* vals,
     out_token[b] = ids[keep - 1];
 }
 
+// Use raw logits (not the sampling distribution) and max-centered FP32
+// accumulation. DeepConf uses positive mean surprisal over top-20, NOT
+// mean log probability: a larger score is more confident in its convention.
+static __global__ void confidence_kernel(const float* row, int v, int k,
+                                         const float* top, float* out) {
+    const float m = top[0];
+    float sum = 0.f, exp_sum = 0.f;
+    for (int i = threadIdx.x; i < v; i += block_size) {
+        const float x = row[i] - m;
+        sum += x;
+        exp_sum += expf(x);
+    }
+    for (int delta = 16; delta; delta >>= 1) {
+        sum += __shfl_down_sync(0xffffffffu, sum, delta);
+        exp_sum += __shfl_down_sync(0xffffffffu, exp_sum, delta);
+    }
+    __shared__ float sums[warp_count], exps[warp_count];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    if (!lane) { sums[warp] = sum; exps[warp] = exp_sum; }
+    __syncthreads();
+    if (warp == 0) {
+        sum = lane < warp_count ? sums[lane] : 0.f;
+        exp_sum = lane < warp_count ? exps[lane] : 0.f;
+        for (int delta = 16; delta; delta >>= 1) {
+            sum += __shfl_down_sync(0xffffffffu, sum, delta);
+            exp_sum += __shfl_down_sync(0xffffffffu, exp_sum, delta);
+        }
+        if (!lane) {
+            float top_sum = 0.f;
+            for (int j = 0; j < k; ++j) top_sum += top[j] - m;
+            const float lse = logf(exp_sum);
+            out[0] = lse - sum / v - logf(float(v)); // KL(U||p)
+            out[1] = lse - top_sum / k;             // -mean(log p_top20)
+        }
+    }
+}
+
 } // namespace
 
 int zf_apply_token_penalties(float* logits, int ld, int B, const int32_t* ids, const float* mul, const float* add, int P,
@@ -443,6 +480,16 @@ int zf_topk(const float* logits, int ld, int B, int V, int k, int32_t* out_ids, 
     topk_kernel<<<B, block_size, 0, stream>>>(logits, ld, V, k, out_ids, out_vals);
     return cudaGetLastError();
 }
+int zf_confidence(const float* logits, int V, int32_t* top_ids, float* top_vals,
+                  float* out, cudaStream_t stream) {
+    if (V <= 0) return cudaErrorInvalidValue;
+    const int k = min(V, 20);
+    const int status = zf_topk(logits, V, 1, V, k, top_ids, top_vals, stream);
+    if (status != cudaSuccess) return status;
+    confidence_kernel<<<1, block_size, 0, stream>>>(logits, V, k, top_vals, out);
+    return cudaGetLastError();
+}
+
 
 int zf_sample_topk(const int32_t* ids, const float* vals, int B, int k, const float* temperature, const float* top_p,
                    const float* min_p, const int32_t* top_k, const float* uniform, int32_t* out_token, cudaStream_t stream) {

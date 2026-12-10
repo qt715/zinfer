@@ -8,12 +8,12 @@ edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
 authors = ["sxlvia <212748636+qt715@users.noreply.github.com>"]
-repository = "https://github.com/qt715/zenfer"
+repository = "https://github.com/qt715/zinfer"
 keywords = ["llm", "inference", "cuda", "rust", "hua-35b"]
 categories = ["science", "command-line-utilities"]
 
 [package]
-name = "zenfer"
+name = "zinfer"
 description = "Native Rust + CUDA (sm_120) inference engine for Hua-35B (Qwen4-35B-A3B-UpLoop) — spiritual successor to WARP"
 version.workspace = true
 edition.workspace = true
@@ -27,11 +27,11 @@ readme = "README.md"
 build = "build.rs"
 
 [lib]
-name = "zenfer"
+name = "zinfer"
 path = "src/lib.rs"
 
 [[bin]]
-name = "zenfer"
+name = "zinfer"
 path = "src/main.rs"
 
 [dependencies]

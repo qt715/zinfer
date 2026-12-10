@@ -5,7 +5,7 @@ use safetensors::{
 };
 use serde_json::json;
 use std::{fs, path::Path};
-use zenfer::model::{
+use zinfer::model::{
     arch::*,
     bundle::{
         Bundle, QuantKind, TensorDtype,
@@ -253,8 +253,53 @@ fn synthetic_bundle_and_validation() {
 }
 
 #[test]
+fn pure_w4_hq_bundle_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = tiny_arch();
+    write_bundle(dir.path(), &a, None, QuantRecipe::DuoRateW4Hq, 19).unwrap();
+    let b = Bundle::open(dir.path()).unwrap();
+    assert_eq!(b.meta.quant.recipe, QuantRecipe::DuoRateW4Hq);
+    for l in 0..a.num_layers() {
+        for projection in ["gate_up", "down"] {
+            assert_eq!(b.linear(&format!("layers.{l}.mlp.experts.{projection}")).unwrap().kind, QuantKind::W4G128);
+        }
+        assert_eq!(b.linear(&format!("layers.{l}.mlp.router")).unwrap().kind, QuantKind::BF16);
+    }
+    assert_eq!(b.linear("mtp.layer.self_attn.q_proj").unwrap().kind, QuantKind::BF16);
+    assert_eq!(b.tensor("lm_head.weight").unwrap().dtype, TensorDtype::BF16);
+}
+
+#[test]
+fn legacy_bundle_loads_without_reexport() {
+    let dir = tempfile::tempdir().unwrap();
+    write_bundle(dir.path(), &tiny_arch(), None, QuantRecipe::DuoRateW3W4, 42).unwrap();
+    let path = dir.path().join(META_FILE);
+    let mut meta: ZinferMeta = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for name in &mut meta.weights {
+        let legacy = name.replace("zinfer_weights-", "zenfer_weights-");
+        fs::rename(dir.path().join(&*name), dir.path().join(&legacy)).unwrap();
+        *name = legacy;
+    }
+    meta.format = "zenfer-bundle".into();
+    let legacy_path = dir.path().join("zenfer_meta.json");
+    fs::write(&legacy_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    fs::remove_file(&path).unwrap();
+    let legacy = Bundle::open(dir.path()).unwrap();
+    assert_eq!(legacy.meta, meta);
+    assert_eq!(legacy.tensor("embed_tokens.weight").unwrap().dtype, TensorDtype::BF16);
+
+    // New metadata takes precedence, regardless of the weight shard basename.
+    meta.format = META_FORMAT.into();
+    meta.model_name = "new-model-name".into();
+    fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    assert_eq!(Bundle::open(dir.path()).unwrap().meta, meta);
+    fs::write(&path, b"invalid JSON").unwrap();
+    assert!(Bundle::open(dir.path()).is_err());
+}
+
+#[test]
 fn hua35b_1m_vram_budget_under_23gib() {
-    use zenfer::model::engine::{EngineConfig, KvDtype, MTP_KV_WINDOW};
+    use zinfer::model::engine::{EngineConfig, KvDtype, MTP_KV_WINDOW};
     assert_eq!(KvDtype::parse("sealkv3"), Some(KvDtype::SealKv3));
     assert_eq!(KvDtype::parse("sealkv2"), Some(KvDtype::SealKv2));
     assert_eq!(KvDtype::SealKv3.as_str(), "sealkv3");
@@ -315,7 +360,7 @@ fn hua35b_1m_vram_budget_under_23gib() {
 #[test]
 fn open_external_bundle_if_requested() {
     // CPU-only exporter interoperability check can be enabled by a caller with a real exported bundle.
-    if let Some(path) = std::env::var_os("ZENFER_TEST_EXPORTED_BUNDLE") {
+    if let Some(path) = std::env::var_os("ZINFER_TEST_EXPORTED_BUNDLE") {
         let bundle = Bundle::open(Path::new(&path)).unwrap();
         bundle.validate().unwrap();
     }

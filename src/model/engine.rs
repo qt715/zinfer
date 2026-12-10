@@ -16,7 +16,7 @@ use super::wsp::WspState;
 use crate::cuda::ffi::{self, ZF_KV_BLOCK};
 use crate::cuda::runtime::{Cublas, CudaGraph, DeviceBuffer, Event, PinnedBuffer, Stream, kcheck, mem_info};
 use crate::sampling::PenaltyEntry;
-use crate::scheduler::batcher::{Fetch, ForwardOut, LogitsSource, ModelRunner, MtpSeq, RowRequest, RowResult, SPEC_DRAFT, StepOptions, StepSeq};
+use crate::scheduler::batcher::{ConfidenceStats, Fetch, ForwardOut, LogitsSource, ModelRunner, MtpSeq, RowRequest, RowResult, SPEC_DRAFT, StepOptions, StepSeq};
 use crate::scheduler::pool::PoolBackend;
 use crate::scheduler::radix::CkptBackend;
 use anyhow::{Context, Result, bail, ensure};
@@ -283,6 +283,7 @@ impl RecurrentRegion {
     }
 }
 
+    loop_cd_omega: f32,
 /// Per-forward metadata, mirrored host (pinned) -> device in one copy.
 struct Meta {
     host: PinnedBuffer<i32>,
@@ -455,6 +456,7 @@ struct PostBufs {
     params_i: Option<(PinnedBuffer<i32>, DeviceBuffer)>,
     out_ids: Option<(PinnedBuffer<i32>, DeviceBuffer)>,
     out_vals: Option<(PinnedBuffer<f32>, DeviceBuffer)>,
+    confidence: Option<(PinnedBuffer<f32>, DeviceBuffer)>,
 }
 
 fn staged<T: Copy>(n: usize) -> Result<(PinnedBuffer<T>, DeviceBuffer)> {
@@ -616,6 +618,7 @@ impl Engine {
             Vec::new()
         };
         let s = Self::alloc_scratch(&arch, loop_cfg.as_ref(), &cfg, &w)?;
+                    loop_cd_omega: bundle.workspace.as_ref().unwrap().loop_cd_omega(),
         let attn_res_bias = match (&w.loop_w, &loop_cfg) {
             (Some(lw), Some(lp)) if lp.mode == LoopMode::Block => {
                 let ar = lw.attn_res.as_ref().context("block loop mode without loop_attn_res weights")?;
@@ -2324,6 +2327,7 @@ impl PostBufs {
             self.out_vals = Some(staged::<f32>(r * kmax)?);
             self.params_f = Some(staged::<f32>(4 * r)?);
             self.params_i = Some(staged::<i32>(r)?);
+            self.confidence = Some(staged::<f32>(2 * r)?);
             self.mask = None;
             self.pen_ids = None;
             self.cap_pen = 0;
@@ -2463,11 +2467,40 @@ impl ModelRunner for Engine {
     fn can_snapshot(&self) -> bool {
         !self.snapshots.is_empty()
     }
+        // commit_p1 protects the core only. Coda KV/GDN depends on the
+        // selected core exit (and latent contrast); previews can also depend
+        // on prefill chunk boundaries. Radix reuse is not proven causal here.
     fn forward(&mut self, seqs: &[StepSeq<'_>], opts: &StepOptions) -> Result<ForwardOut> {
         self.forward_seqs(seqs, opts)
     }
     fn process_logits(&mut self, src: LogitsSource, reqs: &[RowRequest<'_>]) -> Result<Vec<RowResult>> {
         self.process(src, reqs)
+    }
+    fn process_logits_with_confidence(&mut self, src: LogitsSource, reqs: &[RowRequest<'_>]) -> Result<Vec<(RowResult, Option<ConfidenceStats>)>> {
+        if src != LogitsSource::Main || reqs.is_empty() {
+            return Ok(self.process(src, reqs)?.into_iter().map(|r| (r, None)).collect());
+        }
+        let v = self.arch.vocab_size;
+        let n = self.n_logit_rows;
+        ensure!(reqs.iter().all(|r| r.row < n) && reqs.len() <= n, "invalid target rows");
+        self.post.ensure(n, reqs.iter().map(|r| r.penalties.len()).max().unwrap_or(0),
+            v.div_ceil(32), reqs.iter().any(|r| r.mask.is_some()))?;
+        let pb = &self.post;
+        let conf = pb.confidence.as_ref().unwrap();
+        // Reuse candidate scratch before the sampler overwrites it; enqueue
+        // all reads of unmodified logits ahead of any penalty or mask edits.
+        for (i, r) in reqs.iter().enumerate() {
+            k!(zf_confidence(self.s.logits.at::<f32>(r.row * v), v as i32,
+                pb.out_ids.as_ref().unwrap().1.as_ptr(), pb.out_vals.as_ref().unwrap().1.as_ptr(),
+                conf.1.at::<f32>(2 * i), self.stream.raw()));
+        }
+        unsafe { self.stream.d2h(conf.0.as_ptr().cast(), conf.1.ptr(), reqs.len() * 8)?; }
+        // process() performs the existing sampling copy/synchronization.
+        let results = self.process(src, reqs)?;
+        let host = self.post.confidence.as_ref().unwrap().0.as_slice();
+        Ok(results.into_iter().zip(host.chunks_exact(2)).map(|(r, s)| {
+            (r, Some(ConfidenceStats { self_certainty: s[0], deepconf_top20: s[1] }))
+        }).collect())
     }
     fn mtp_extend(&mut self, seqs: &[MtpSeq<'_>]) -> Result<()> {
         self.mtp_extend_seqs(seqs)

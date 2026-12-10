@@ -1,4 +1,4 @@
-#include "zenfer_kernels.h"
+#include "zinfer_kernels.h"
 #include <cuda_runtime.h>
 
 static constexpr int WARP = 32;

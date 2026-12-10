@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare a short plain-Qwen4 NumPy forward with Zenfer's dump-logits CLI.
+"""Compare a short plain-Qwen4 NumPy forward with Zinfer's dump-logits CLI.
 
 By default reproduce the bundle's quantization from the original HF tensors;
 --hf-precision instead measures end-to-end quantization drift from BF16 HF.
@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 from safetensors.numpy import load_file
 
-from export_zenfer_bundle import (Checkpoint, architecture, engram_names,
+from export_zinfer_bundle import (Checkpoint, architecture, engram_names,
                                   source_tensor, tensor_specs, to_f32, weight_kind)
 
 
@@ -226,14 +226,18 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("checkpoint", type=Path)
     p.add_argument("bundle", type=Path)
-    p.add_argument("--zenfer", default="zenfer", help="path to the built binary")
+    p.add_argument("--zinfer", default="zinfer", help="path to the built binary")
     p.add_argument("--tokens", default="1,2,3")
     p.add_argument("--gpu", type=int, default=0)
     p.add_argument("--hf-precision", action="store_true")
     p.add_argument("--atol", type=float, default=0.02)
     p.add_argument("--rtol", type=float, default=0.02)
     args = p.parse_args()
-    meta = json.loads((args.bundle/"zenfer_meta.json").read_text())
+    meta_path = args.bundle/"zinfer_meta.json"
+    try:
+        meta = json.loads(meta_path.read_text())
+    except FileNotFoundError:
+        meta = json.loads((args.bundle/"zenfer_meta.json").read_text())
     tokens = [int(t) for t in args.tokens.split(",")]
     ref = Reference(Checkpoint(args.checkpoint), None if args.hf_precision else meta["quant"]["recipe"])
     if ref.a != meta["arch"]:
@@ -247,7 +251,7 @@ def main():
     expected = ref.forward(tokens, refusal)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/"logits.npy"
-        subprocess.run([args.zenfer, "dump-logits", "--bundle", str(args.bundle), "--tokens", args.tokens,
+        subprocess.run([args.zinfer, "dump-logits", "--bundle", str(args.bundle), "--tokens", args.tokens,
                         "--out",str(path),"--all-rows","--no-loop","--kv-dtype","f16","--gpu", str(args.gpu)], check=True)
         actual = np.load(path, allow_pickle=False)
     if actual.shape != expected.shape:

@@ -24,6 +24,7 @@ pub struct ExtraBody {
     pub num_loops: Option<usize>,
     pub halt_mode: Option<HaltMode>,
     pub spec_mode: Option<SpecMode>,
+    pub loop_cd_omega: Option<f32>,
 }
 
 pub fn parse_extra_body(req: &Value) -> Result<ExtraBody, String> {

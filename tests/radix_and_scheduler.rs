@@ -2,8 +2,8 @@ mod radix_pool {
 
     use anyhow::Result;
     use std::collections::{HashMap, HashSet};
-    use zenfer::scheduler::pool::{PagedSwarmPool, PoolBackend};
-    use zenfer::scheduler::radix::{BLOCK_SIZE, CkptBackend, HybridRadixCache};
+    use zinfer::scheduler::pool::{PagedSwarmPool, PoolBackend};
+    use zinfer::scheduler::radix::{BLOCK_SIZE, CkptBackend, HybridRadixCache};
 
     /// Recurrent state of each sequence slot is modelled as one fingerprint value.
     #[derive(Default)]
@@ -388,8 +388,8 @@ mod radix_pool {
 mod ple {
     use half::f16;
     use rand::{Rng, SeedableRng, rngs::SmallRng};
-    use zenfer::model::arch::{HUA35B_EOS, HUA35B_VOCAB, PleGeometry};
-    use zenfer::model::ple::{EngramTable, PleGatherer, PleHasher};
+    use zinfer::model::arch::{HUA35B_EOS, HUA35B_VOCAB, PleGeometry};
+    use zinfer::model::ple::{EngramTable, PleGatherer, PleHasher};
 
     fn reference(geom: &PleGeometry, eos: u32, tok: u32, prev: &[u32]) -> Vec<u32> {
         let mut context = vec![tok];
@@ -533,11 +533,11 @@ mod batcher {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use tokio::sync::mpsc;
-    use zenfer::model::arch::{HaltMode, SpecMode};
-    use zenfer::sampling::{SamplingOverrides, SamplingParams, SpecialTokenIds};
-    use zenfer::scheduler::batcher::{BatcherConfig, BatcherHandle, GenEvent, GenRequest, GenResult, hit_periodic_loop};
+    use zinfer::model::arch::{HaltMode, SpecMode};
+    use zinfer::sampling::{SamplingOverrides, SamplingParams, SpecialTokenIds};
+    use zinfer::scheduler::batcher::{BatcherConfig, BatcherHandle, GenEvent, GenRequest, GenResult, hit_periodic_loop};
 
-    const REPLY: &str = "Zenfer streams tokens quickly";
+    const REPLY: &str = "Zinfer streams tokens quickly";
 
     fn reply_ids() -> Vec<u32> {
         common::encode(REPLY)
@@ -561,7 +561,7 @@ mod batcher {
 
     fn greedy() -> SamplingParams {
         let o = SamplingOverrides { temperature: Some(0.0), ..Default::default() };
-        SamplingParams::from_env_defaults(&o, &[("ZENFER_DEFAULT_DRY_MULTIPLIER", "0.35")])
+        SamplingParams::from_env_defaults(&o, &[("ZINFER_DEFAULT_DRY_MULTIPLIER", "0.35")])
     }
 
     fn request(prompt: Vec<u32>, spec: SpecMode, loops: usize, max_new: usize) -> (GenRequest, mpsc::UnboundedReceiver<GenEvent>) {

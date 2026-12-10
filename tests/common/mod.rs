@@ -7,15 +7,15 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
-use zenfer::model::wsp::WspState;
-use zenfer::scheduler::batcher::{Fetch, ForwardOut, LogitsSource, ModelRunner, MtpSeq, RowRequest, RowResult, StepOptions, StepSeq};
-use zenfer::scheduler::pool::PoolBackend;
-use zenfer::scheduler::radix::CkptBackend;
+use zinfer::model::wsp::WspState;
+use zinfer::scheduler::batcher::{Fetch, ForwardOut, LogitsSource, ModelRunner, MtpSeq, RowRequest, RowResult, StepOptions, StepSeq};
+use zinfer::scheduler::pool::PoolBackend;
+use zinfer::scheduler::radix::CkptBackend;
 
 pub const VOCAB: usize = 248_320;
 
 pub fn tokenizer_path() -> PathBuf {
-    if let Ok(p) = std::env::var("ZENFER_TEST_TOKENIZER") {
+    if let Ok(p) = std::env::var("ZINFER_TEST_TOKENIZER") {
         let pb = PathBuf::from(p);
         if pb.exists() {
             return pb;

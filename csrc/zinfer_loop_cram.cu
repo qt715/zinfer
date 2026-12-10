@@ -1,4 +1,4 @@
-#include "zenfer_kernels.h"
+#include "zinfer_kernels.h"
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <math.h>
@@ -848,3 +848,135 @@ int zf_loop_attn_res(const float* const* hist, int depth, const float* q, const 
     return cudaGetLastError();
 }
 #undef VEC_LAUNCH
+
+// Workspace layers operate on each stream in FP32 and use zero-centered norm weights.
+__global__ static void workspace_norm(const float* src, const float* w, int hc, int d,
+                                      int stride, int offset, float eps, float* out) {
+    const int token = blockIdx.x / hc, stream = blockIdx.x % hc;
+    src += blockIdx.x * d;
+    out += token * stride + offset + stream * d;
+    w += stream * d;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < d; i += Threads) ss += src[i] * src[i];
+    const float inv = rsqrtf(reduce(ss) / d + eps);
+    for (int i = threadIdx.x; i < d; i += Threads) out[i] = src[i] * inv * (1.f + w[i]);
+}
+__global__ static void workspace_finish(float* out, const float* x, const float* norm_prev,
+                                       const float* delta, const float* g, const float* k,
+                                       int hc, int d, float eps, bool entry) {
+    const int token = blockIdx.x / hc, stream = blockIdx.x % hc;
+    const int off = stream * d;
+    x += blockIdx.x * d;
+    out += blockIdx.x * d;
+    delta += blockIdx.x * d;
+    g += off;
+    k += off;
+    float xx = 0.f, dd = 0.f, nn = 0.f;
+    if (entry) norm_prev += token * 2 * hc * d + off;
+    for (int i = threadIdx.x; i < d; i += Threads) {
+        xx += x[i] * x[i]; dd += delta[i] * delta[i];
+        if (entry) nn += norm_prev[i] * norm_prev[i];
+    }
+    const float xr = sqrtf(reduce(xx) / d + eps);
+    const float dr = xr / sqrtf(reduce(dd) / d + eps);
+    const float nr = entry ? xr / sqrtf(reduce(nn) / d + eps) : 0.f;
+    for (int i = threadIdx.x; i < d; i += Threads) {
+        const float v = x[i];
+        out[i] = entry ? v + g[i] * (norm_prev[i] * nr - v) + k[i] * delta[i] * dr
+                       : v + k[i] * v + g[i] * delta[i] * dr;
+    }
+}
+__global__ static void workspace_syndrome(const float* x, int hc, int d, float* out) {
+    x += blockIdx.x * hc * d;
+    float inv[4];
+    for (int a = 0; a < hc; ++a) {
+        float ss = 0.f;
+        for (int i = threadIdx.x; i < d; i += Threads) ss += x[a*d+i] * x[a*d+i];
+        inv[a] = 1.f / (sqrtf(reduce(ss)) + 1e-8f);
+    }
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < d; i += Threads) {
+        float s = 0.f;
+        for (int a = 0; a < hc; ++a) s += x[a*d+i] * inv[a];
+        ss += s*s;
+    }
+    const float sum = reduce(ss);
+    if (threadIdx.x == 0) out[blockIdx.x] = float(hc) - sum / float(hc);
+}
+__global__ static void workspace_select(float* out, const float* early, const float* syndrome,
+                                       float tau, int width) {
+    const int t = blockIdx.x;
+    if (syndrome[t] <= tau)
+        for (int i = threadIdx.x; i < width; i += Threads) out[t*width+i] = early[t*width+i];
+}
+__global__ static void workspace_contrast(float* out, const float* first,
+                                         const float* syndrome, float tau,
+                                         float omega, int hc, int d) {
+    if (syndrome && syndrome[blockIdx.x / hc] <= tau) return;
+    out += blockIdx.x * d;
+    first += blockIdx.x * d;
+    float before = 0.f, after = 0.f;
+    for (int i = threadIdx.x; i < d; i += Threads) {
+        const float x = out[i], y = x + omega * (x - first[i]);
+        before += x*x; after += y*y;
+    }
+    const float b = reduce(before), a = reduce(after);
+    // If contrast cancels a stream exactly, retain its original direction;
+    // a zero direction cannot be rescaled to a nonzero RMS.
+    if (a == 0.f) return;
+    const float ratio = sqrtf(b/a);
+    for (int i = threadIdx.x; i < d; i += Threads) {
+        const float x = out[i];
+        out[i] = (x + omega * (x - first[i])) * ratio;
+    }
+}
+int zf_workspace_contrast(float* out, const float* first, const float* syndrome,
+                          float tau, float omega, int t, int hc, int d, cudaStream_t stream) {
+    if (!t || omega == 0.f) return 0;
+    workspace_contrast<<<t*hc, Threads, 0, stream>>>(out, first, syndrome, tau, omega, hc, d);
+    return cudaGetLastError();
+}
+int zf_workspace_norm(const float* x, const float* w, int t, int hc, int d, int stride,
+                      int offset, float eps, float* out, cudaStream_t stream) {
+    workspace_norm<<<t*hc, Threads, 0, stream>>>(x, w, hc, d, stride, offset, eps, out);
+    return cudaGetLastError();
+}
+int zf_workspace_finish(float* out, const float* x, const float* norm_prev, const float* delta,
+                        const float* g, const float* k, int t, int hc, int d, float eps,
+                        int entry, cudaStream_t stream) {
+    workspace_finish<<<t*hc, Threads, 0, stream>>>(out, x, norm_prev, delta, g, k, hc, d, eps, entry != 0);
+    return cudaGetLastError();
+}
+int zf_workspace_syndrome(const float* x, int t, int hc, int d, float* out, cudaStream_t stream) {
+    if (hc != 4) return cudaErrorInvalidValue;
+    workspace_syndrome<<<t, Threads, 0, stream>>>(x, hc, d, out);
+    return cudaGetLastError();
+}
+int zf_workspace_select(float* out, const float* early, const float* syndrome, float tau,
+                        int t, int width, cudaStream_t stream) {
+    workspace_select<<<t, Threads, 0, stream>>>(out, early, syndrome, tau, width);
+    return cudaGetLastError();
+}
+
+// The preview table aliases untouched prefix blocks and remaps only blocks
+// visited by this forward into a bounded step-local shadow suffix.
+__global__ static void workspace_remap(const int32_t* cu, const int32_t* token_seq,
+                                      const int32_t* token_slot, const int32_t* positions,
+                                      int t, int max_blocks, int shadow_base,
+                                      int32_t* table, int32_t* mapping) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= t) return;
+    const int s = token_seq[i], start = cu[s], pos = positions[i];
+    const int logical = pos / ZF_KV_BLOCK;
+    const int shadow = shadow_base + start / ZF_KV_BLOCK + 2*s
+        + logical - positions[start] / ZF_KV_BLOCK;
+    if (i == start || pos % ZF_KV_BLOCK == 0)
+        table[token_slot[i]*max_blocks + logical] = shadow;
+    mapping[i] = shadow * ZF_KV_BLOCK + pos % ZF_KV_BLOCK;
+}
+int zf_workspace_remap(const int32_t* cu, const int32_t* token_seq, const int32_t* token_slot,
+                       const int32_t* positions, int t, int max_blocks, int shadow_base,
+                       int32_t* table, int32_t* mapping, cudaStream_t stream) {
+    workspace_remap<<<(t+Threads-1)/Threads,Threads,0,stream>>>(cu,token_seq,token_slot,positions,t,max_blocks,shadow_base,table,mapping);
+    return cudaGetLastError();
+}

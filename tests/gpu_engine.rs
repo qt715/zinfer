@@ -1,4 +1,4 @@
-//! GPU engine contract tests on synthetic tiny bundles (requires a CUDA device; `ZENFER_TEST_GPU`
+//! GPU engine contract tests on synthetic tiny bundles (requires a CUDA device; `ZINFER_TEST_GPU`
 //! selects it, default 0): chunked/batched/decoded forwards agree, CUDA-graph replay equals eager
 //! execution, snapshots restore recurrent state exactly, KV quantisation stays close to F16, the
 //! looped stack (UpLoop + CRAM + ProbFormer + halting) runs deterministically, MTP drafts exist and
@@ -6,19 +6,19 @@
 
 use std::path::Path;
 use std::sync::Mutex;
-use zenfer::cuda::runtime::select_device;
-use zenfer::model::arch::{HaltMode, LoopMode, QuantRecipe};
-use zenfer::model::bundle::{Bundle, synthetic};
-use zenfer::model::engine::{Engine, EngineConfig, KvDtype};
-use zenfer::sampling::PenaltyEntry;
-use zenfer::scheduler::batcher::{Fetch, LogitsSource, ModelRunner, MtpSeq, RowRequest, RowResult, StepOptions, StepSeq};
-use zenfer::scheduler::pool::PoolBackend;
+use zinfer::cuda::runtime::select_device;
+use zinfer::model::arch::{HaltMode, LoopMode, QuantRecipe};
+use zinfer::model::bundle::{Bundle, synthetic};
+use zinfer::model::engine::{Engine, EngineConfig, KvDtype};
+use zinfer::sampling::PenaltyEntry;
+use zinfer::scheduler::batcher::{Fetch, LogitsSource, ModelRunner, MtpSeq, RowRequest, RowResult, StepOptions, StepSeq};
+use zinfer::scheduler::pool::PoolBackend;
 
 /// CUDA contexts are per thread and the engines are large relative to the shared GPU: one at a time.
 static GPU: Mutex<()> = Mutex::new(());
 
 fn gpu() -> i32 {
-    std::env::var("ZENFER_TEST_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    std::env::var("ZINFER_TEST_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
 fn write_tiny(dir: &Path, with_loop: bool, recipe: QuantRecipe, mode: LoopMode) {
@@ -287,9 +287,20 @@ fn mtp_drafts_and_logits_processing() {
     let top7 = row7.iter().enumerate().fold((0, f32::NEG_INFINITY), |(bi, bv), (i, &x)| if x > bv { (i, x) } else { (bi, bv) }).0;
     let pen = [PenaltyEntry { id: top7 as i32, mul: 1.0, add: f32::INFINITY }];
     let mask: Vec<u32> = vec![0x5555_5555; v.div_ceil(32)];
-    let res = e.process(LogitsSource::Main, &[RowRequest { row: 7, penalties: &pen, mask: Some(&mask), fetch: Fetch::Argmax }]).unwrap();
+    let res = e.process_logits_with_confidence(LogitsSource::Main, &[RowRequest { row: 7, penalties: &pen, mask: Some(&mask), fetch: Fetch::Argmax }]).unwrap();
     let expect = (0..v).filter(|&i| i % 2 == 0 && i != top7).max_by(|&a, &b| row7[a].total_cmp(&row7[b]).then(b.cmp(&a))).unwrap();
-    assert_eq!(res, vec![RowResult::Token(expect as u32)]);
+    assert_eq!(res[0].0, RowResult::Token(expect as u32));
+    let stats = res[0].1.unwrap();
+    let mut raw = row7.iter().map(|&x| x as f64).collect::<Vec<_>>();
+    raw.sort_by(|a,b| b.total_cmp(a));
+    let m = raw[0];
+    let lse = m + raw.iter().map(|x| (x-m).exp()).sum::<f64>().ln();
+    let kl_u_p = lse - raw.iter().sum::<f64>()/v as f64 - (v as f64).ln();
+    // Positive mean surprisal, not mean log probability.
+    let deepconf = lse - raw[..20].iter().sum::<f64>()/20.;
+    assert!((stats.self_certainty as f64-kl_u_p).abs()<1e-5);
+    assert!((stats.deepconf_top20 as f64-deepconf).abs()<1e-5);
+    assert!(stats.deepconf_top20 > 0.);
     let res = e
         .process(
             LogitsSource::Main,
@@ -304,6 +315,11 @@ fn mtp_drafts_and_logits_processing() {
     let row8 = &host[8 * v..9 * v];
     let arg8 = row8.iter().enumerate().fold((0, f32::NEG_INFINITY), |(bi, bv), (i, &x)| if x > bv { (i, x) } else { (bi, bv) }).0;
     assert_eq!(res, vec![RowResult::Token(arg8 as u32)], "temperature 0 sampling is greedy");
+    let plan = [RowRequest { row: 9, penalties: &[], mask: None,
+        fetch: Fetch::Sample { k: 20, temperature: 0.75, top_p: 0.93, min_p: 0.01, top_k: 20, uniform: 0.37 } }];
+    let without = e.process(LogitsSource::Main, &plan).unwrap();
+    let with = e.process_logits_with_confidence(LogitsSource::Main, &plan).unwrap();
+    assert_eq!(without[0], with[0].0);
 
     // MTP: extend over the prompt rows (each paired with its next token), then two draft steps.
     let next: Vec<u32> = toks[1..].iter().copied().chain([3]).collect();
@@ -311,8 +327,9 @@ fn mtp_drafts_and_logits_processing() {
     let mut drafts = Vec::new();
     let mut pos = 20;
     for _ in 0..3 {
-        let r = e.process(LogitsSource::Draft, &[RowRequest { row: 0, penalties: &[], mask: None, fetch: Fetch::Argmax }]).unwrap();
-        let RowResult::Token(t) = r[0] else { panic!("expected a token") };
+        let r = e.process_logits_with_confidence(LogitsSource::Draft, &[RowRequest { row: 0, penalties: &[], mask: None, fetch: Fetch::Argmax }]).unwrap();
+        assert_eq!(r[0].1, None);
+        let RowResult::Token(t) = r[0].0 else { panic!("expected a token") };
         assert!((t as usize) < v);
         drafts.push(t);
         pos += 1;
@@ -321,13 +338,44 @@ fn mtp_drafts_and_logits_processing() {
     assert_eq!(drafts.len(), 3);
 }
 
+#[test]
+fn full_vocab_confidence_matches_f64_reference() {
+    use zinfer::cuda::{ffi, runtime::{DeviceBuffer, Stream, kcheck}};
+    let _g = GPU.lock().unwrap();
+    select_device(gpu(), None).unwrap();
+    let stream = Stream::new().unwrap();
+    let v = 248_320;
+    let mut raw = vec![3f32;v];
+    let logits = DeviceBuffer::alloc(v*4).unwrap();
+    let ids = DeviceBuffer::alloc(20*4).unwrap();
+    let vals = DeviceBuffer::alloc(20*4).unwrap();
+    let out = DeviceBuffer::alloc(8).unwrap();
+    for peaked in [false,true] {
+        if peaked {
+            for (i, x) in raw.iter_mut().enumerate() { *x = (i % 313) as f32 / 25. - 5.; }
+            for i in 0..19 { raw[i] = 14. + i as f32 / 4.; }
+        }
+        logits.copy_from_host_sync(0,&raw).unwrap();
+        kcheck(unsafe { ffi::zf_confidence(logits.as_ptr(),v as i32,ids.as_ptr(),vals.as_ptr(),out.as_ptr(),stream.raw()) },"confidence").unwrap();
+        stream.synchronize().unwrap();
+        let mut got = [0f32;2];
+        out.copy_to_host_sync(0,&mut got).unwrap();
+        let mut sorted: Vec<_> = raw.iter().map(|&x| f64::from(x)).collect();
+        sorted.sort_unstable_by(|a,b| b.total_cmp(a));
+        let m = sorted[0];
+        let lse = m + sorted.iter().map(|x| (x-m).exp()).sum::<f64>().ln();
+        let expected = [lse-sorted.iter().sum::<f64>()/v as f64-(v as f64).ln(),lse-sorted[..20].iter().sum::<f64>()/20.];
+        for i in 0..2 { assert!((got[i] as f64-expected[i]).abs()<2e-5, "{got:?} vs {expected:?}"); }
+    }
+}
+
 /// Production head / GDN / HC widths (hidden 2048, 4 streams, head_dim 256, GDN 16k/32v x 128 so the
 /// chunked WY prefill runs) on a 4-layer stack: a 100-token single-shot prefill must match chunked +
 /// decoded processing of the same tokens, and the looped stack must run at full width.
 #[test]
 fn hua_width_layers_chunk_prefill_matches_decode() {
     let _g = GPU.lock().unwrap();
-    use zenfer::model::arch::{ArchConfig, LayerKind, LoopConfig, PleGeometry};
+    use zinfer::model::arch::{ArchConfig, LayerKind, LoopConfig, PleGeometry};
     let mut arch = ArchConfig::hua35b();
     arch.layer_types = vec![LayerKind::Linear, LayerKind::Linear, LayerKind::Linear, LayerKind::Full];
     arch.vocab_size = 2048;
@@ -468,8 +516,8 @@ fn naive_uniform_attn(q: &[f32], k: &[f32], v: &[f32], l: usize, hq: usize, hkv:
 /// Proves SealKV closely tracks F16 and strictly beats naive uniform 3-bit / 2-bit without BMS.
 #[test]
 fn sealkv_bms_attention_parity_and_beats_naive_uniform() {
-    use zenfer::cuda::ffi;
-    use zenfer::cuda::runtime::{DeviceBuffer, Stream};
+    use zinfer::cuda::ffi;
+    use zinfer::cuda::runtime::{DeviceBuffer, Stream};
     let _g = GPU.lock().unwrap();
     select_device(gpu(), None).unwrap();
     let stream = Stream::new().unwrap();
@@ -652,7 +700,7 @@ fn sealkv_chunked_qsa_uploop_and_spec_rollback() {
 /// and handles positions wrapping past 4096 cleanly under both F16 and SealKV.
 #[test]
 fn windowed_mtp_kv_wraps_past_4096_cleanly() {
-    use zenfer::model::engine::MTP_KV_WINDOW;
+    use zinfer::model::engine::MTP_KV_WINDOW;
     let _g = GPU.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     write_tiny(dir.path(), false, QuantRecipe::W4G128, LoopMode::UpLoop);

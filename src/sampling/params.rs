@@ -146,7 +146,9 @@ impl<const N: usize> EnvSource for [(&str, &str); N] {
 }
 
 fn env_get(env: &dyn EnvSource, name: &str) -> Option<String> {
-    env.get(&format!("ZENFER_{name}")).or_else(|| env.get(&format!("WARP_{name}")))
+    env.get(&format!("ZINFER_{name}"))
+        .or_else(|| env.get(&format!("ZENFER_{name}")))
+        .or_else(|| env.get(&format!("WARP_{name}")))
 }
 
 fn env_f(env: &dyn EnvSource, name: &str, default: f32) -> f32 {

@@ -1,5 +1,5 @@
-//! Raw FFI: the CUDA runtime / cuBLAS subset zenfer uses plus every launcher declared in
-//! `csrc/zenfer_kernels.h`. Semantics of each launcher are documented in the header; the Rust
+//! Raw FFI: the CUDA runtime / cuBLAS subset zinfer uses plus every launcher declared in
+//! `csrc/zinfer_kernels.h`. Semantics of each launcher are documented in the header; the Rust
 //! signatures mirror it 1:1 (`int` -> `c_int`, pointers keep their constness).
 #![allow(non_camel_case_types, clippy::too_many_arguments)]
 
@@ -141,12 +141,12 @@ unsafe extern "C" {
         algo: c_int,
     ) -> cublasStatus_t;
 
-    // ---------------- zenfer_kernels.h: geometry ----------------
+    // ---------------- zinfer_kernels.h: geometry ----------------
     pub fn zf_kv_row_bytes(kv_dtype: c_int, head_dim: c_int) -> usize;
     pub fn zf_kv_k_block_bytes(kv_dtype: c_int, head_dim: c_int) -> usize;
     pub fn zf_kv_v_block_bytes(kv_dtype: c_int, head_dim: c_int) -> usize;
     pub fn zf_idx_pool_row_bytes(idx_dim: c_int) -> usize;
-    // ---------------- zenfer_w4_moe.cu (Slice A) ----------------
+    // ---------------- zinfer_w4_moe.cu (Slice A) ----------------
     pub fn zf_linear(
         x: *const f32,
         ldx: c_int,
@@ -273,7 +273,7 @@ unsafe extern "C" {
         stream: cudaStream_t,
     ) -> c_int;
 
-    // ---------------- zenfer_deltanet.cu (Slice B) ----------------
+    // ---------------- zinfer_deltanet.cu (Slice B) ----------------
     pub fn zf_conv_save_prefixes(
         x: *const f32,
         ldx: c_int,
@@ -388,7 +388,7 @@ unsafe extern "C" {
         stream: cudaStream_t,
     ) -> c_int;
 
-    // ---------------- zenfer_attn_qsa.cu (Slice C) ----------------
+    // ---------------- zinfer_attn_qsa.cu (Slice C) ----------------
     pub fn zf_head_rmsnorm_rope(
         x: *mut f32,
         ld: c_int,
@@ -527,7 +527,7 @@ unsafe extern "C" {
         nsel: *mut i32,
         stream: cudaStream_t,
     ) -> c_int;
-    // ---------------- zenfer_loop_cram.cu (Slice D) ----------------
+    // ---------------- zinfer_loop_cram.cu (Slice D) ----------------
     pub fn zf_hc_stream_mean(res: *const f32, t: c_int, hc: c_int, d: c_int, out: *mut f32, stream: cudaStream_t) -> c_int;
     pub fn zf_hc_broadcast_add(
         res: *mut f32,
@@ -683,6 +683,7 @@ unsafe extern "C" {
         threshold: f32,
         stream: cudaStream_t,
     ) -> c_int;
+    pub fn zf_workspace_contrast(out: *mut f32, first: *const f32, syndrome: *const f32, tau: f32, omega: f32, t: c_int, hc: c_int, d: c_int, stream: cudaStream_t) -> c_int;
     pub fn zf_orthogonalize(res: *mut f32, v: *const f32, strength: f32, t: c_int, hc: c_int, d: c_int, stream: cudaStream_t) -> c_int;
     pub fn zf_wsp_steer(
         res: *mut f32,
@@ -709,7 +710,7 @@ unsafe extern "C" {
         stream: cudaStream_t,
     ) -> c_int;
 
-    // ---------------- zenfer_sampler.cu (Slice E) ----------------
+    // ---------------- zinfer_sampler.cu (Slice E) ----------------
     pub fn zf_apply_token_penalties(
         logits: *mut f32,
         ld: c_int,
@@ -729,6 +730,7 @@ unsafe extern "C" {
         mask_words: c_int,
         stream: cudaStream_t,
     ) -> c_int;
+    pub fn zf_confidence(logits: *const f32, v: c_int, top_ids: *mut i32, top_vals: *mut f32, out: *mut f32, stream: cudaStream_t) -> c_int;
     pub fn zf_argmax(logits: *const f32, ld: c_int, b: c_int, v: c_int, out_id: *mut i32, out_val: *mut f32, stream: cudaStream_t)
     -> c_int;
     pub fn zf_topk(

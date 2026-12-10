@@ -133,7 +133,7 @@ impl TensorFiles {
 #[derive(Debug)]
 pub struct Bundle {
     pub dir: PathBuf,
-    pub meta: ZenferMeta,
+    pub meta: ZinferMeta,
     pub loop_cfg: Option<LoopConfig>,
     main: TensorFiles,
     loops: TensorFiles,
@@ -142,7 +142,16 @@ pub struct Bundle {
 }
 impl Bundle {
     pub fn open(dir: &Path) -> Result<Self> {
-        let meta: ZenferMeta = serde_json::from_reader(File::open(dir.join(META_FILE)).context(META_FILE)?).context(META_FILE)?;
+        let mut meta_path = dir.join(META_FILE);
+        let file = match File::open(&meta_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                meta_path = dir.join("zenfer_meta.json");
+                File::open(&meta_path)
+            }
+            result => result,
+        }.with_context(|| format!("opening {}", meta_path.display()))?;
+        let meta: ZinferMeta = serde_json::from_reader(file)
+            .with_context(|| format!("reading {}", meta_path.display()))?;
         meta.validate()?;
         let mut main = TensorFiles::default();
         for file in &meta.weights {
@@ -577,7 +586,7 @@ pub mod synthetic {
             let w3 = match recipe {
                 QuantRecipe::DuoRateW3W4 => name.ends_with("mlp.experts.down") || mid_gate_up,
                 QuantRecipe::DuoRate22Gb => mid_gate_up,
-                QuantRecipe::W4G128 => false,
+                QuantRecipe::W4G128 | QuantRecipe::DuoRateW4Hq => false,
             };
             let (dtype, data, s) = if w3 {
                 let (q, s) = quant::quantize_w3g128(&values, rows, k);
@@ -592,7 +601,7 @@ pub mod synthetic {
             *shape.last_mut().unwrap() = k / 128;
             tensors.push((format!("{name}.scales"), Dtype::F16, shape, s.into_iter().flat_map(|v| v.to_bits().to_le_bytes()).collect()));
         }
-        let file = "zenfer_weights-00001-of-00001.safetensors";
+        let file = "zinfer_weights-00001-of-00001.safetensors";
         save(&dir.join(file), &tensors)?;
         drop(tensors);
         let mut sidecars = Sidecars::default();
@@ -628,7 +637,7 @@ pub mod synthetic {
         if dir.join("tokenizer/tokenizer.json").is_file() {
             sidecars.tokenizer = Some("tokenizer/tokenizer.json".into());
         }
-        let meta = ZenferMeta {
+        let meta = ZinferMeta {
             format: META_FORMAT.into(),
             version: META_VERSION,
             model_name: "synthetic".into(),

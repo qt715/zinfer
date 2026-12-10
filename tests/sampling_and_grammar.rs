@@ -1,9 +1,9 @@
 use rand::{SeedableRng, rngs::SmallRng};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
-use zenfer::model::arch::{HUA35B_VOCAB, HaltMode, SpecMode};
-use zenfer::sampling::*;
-use zenfer::server::{
+use zinfer::model::arch::{HUA35B_VOCAB, HaltMode, SpecMode};
+use zinfer::sampling::*;
+use zinfer::server::{
     chat_template::{TemplateOptions, render},
     openai::*,
 };
@@ -35,12 +35,16 @@ fn code_safe_defaults_and_environment() {
     assert_eq!(p, defaults);
     let env = [
         ("WARP_DEFAULT_TEMPERATURE", "0.7"),
-        ("ZENFER_DEFAULT_TEMPERATURE", "0"),
+        ("ZINFER_DEFAULT_TEMPERATURE", "0"),
+        ("ZENFER_DEFAULT_TEMPERATURE", "0.4"),
+        ("ZENFER_DEFAULT_TOP_P", "0.8"),
+        ("WARP_DEFAULT_TOP_P", "0.5"),
         ("WARP_DEFAULT_DRY_ALLOWED_LEN", "9"),
         ("WARP_STRICT_TOOLS", "0"),
     ];
     let p = SamplingParams::from_env_defaults(&SamplingOverrides::default(), &env);
     assert!(p.is_greedy());
+    assert_eq!(p.top_p, 0.8);
     assert_eq!(p.dry_allowed_length, 9);
     assert!(!p.strict_tools);
 }
@@ -230,6 +234,8 @@ fn tool_calls_and_streaming_are_chunk_invariant() {
 fn loop_extras_errors_and_alias_precedence() {
     let parsed = parse_extra_body(&json!({"num_loops":2,"extra_body":{"num_loops":6,"spec_mode":"mtp","halt_mode":"soft"}})).unwrap();
     assert_eq!(parsed, ExtraBody { num_loops: Some(2), spec_mode: Some(SpecMode::Mtp), halt_mode: Some(HaltMode::Soft) });
+    assert_eq!(parse_extra_body(&json!({"loop_cd_omega":0.25,"extra_body":{"loop_cd_omega":0.5}})).unwrap().loop_cd_omega, Some(0.25));
+    assert!(parse_extra_body(&json!({"loop_cd_omega":"large"})).is_err());
     for invalid in [json!(0), json!(7), json!(-1), json!(1.5), json!("2"), json!(true)] {
         assert!(parse_extra_body(&json!({"extra_body":{"num_loops":invalid}})).unwrap_err().contains("num_loops"));
     }

@@ -1,5 +1,5 @@
 //! Hua-35B (`Qwen4-35B-A3B-UpLoop`) architecture: exact constants, the bundle geometry
-//! (`zenfer_meta.json` -> [`ArchConfig`]), the Hua loop configuration (`loop_config.json` ->
+//! (`zinfer_meta.json` -> [`ArchConfig`]), the Hua loop configuration (`loop_config.json` ->
 //! [`LoopConfig`]), the recurrent/KV cache slot maps and the per-request layer schedule.
 //!
 //! Every dimension the engine and the kernels use comes from [`ArchConfig`]; the `HUA35B_*`
@@ -154,7 +154,7 @@ impl PleGeometry {
     }
 }
 
-/// Model geometry (`zenfer_meta.json` -> `arch`). All fields are required in the JSON so a bundle
+/// Model geometry (`zinfer_meta.json` -> `arch`). All fields are required in the JSON so a bundle
 /// is never silently interpreted with defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArchConfig {
@@ -330,7 +330,7 @@ impl ArchConfig {
             (None, None) => {}
             _ => bail!("ple_layer and ple must be set together"),
         }
-        ensure!(self.mtp_layers <= 1, "zenfer supports at most one MTP layer");
+        ensure!(self.mtp_layers <= 1, "zinfer supports at most one MTP layer");
         ensure!((self.eos_token_id as usize) < self.vocab_size, "eos_token_id out of vocabulary");
         Ok(())
     }
@@ -353,6 +353,9 @@ pub enum QuantRecipe {
     /// DuoRate-22GB: W4 on `mlp.experts.down`, attn, GDN, shared, `lm_head`, MTP; BF16 on HC/PLE; W3 on mid `[4..36)` `gate_up`.
     #[serde(rename = "duorate_22gb")]
     DuoRate22Gb,
+    /// HQ dense BF16 with exclusively W4 group-128 routed experts.
+    #[serde(rename = "duorate_w4_hq")]
+    DuoRateW4Hq,
 }
 
 /// Looped-core execution mode.
@@ -749,10 +752,10 @@ pub fn layer_schedule(arch: &ArchConfig, lp: Option<&LoopConfig>, num_loops: usi
     steps
 }
 
-/// Bundle descriptor (`zenfer_meta.json`).
+/// Bundle descriptor (`zinfer_meta.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ZenferMeta {
-    /// Always `"zenfer-bundle"`.
+pub struct ZinferMeta {
+    /// `"zinfer-bundle"` or the legacy `"zenfer-bundle"`.
     pub format: String,
     pub version: u32,
     pub model_name: String,
@@ -764,9 +767,9 @@ pub struct ZenferMeta {
     pub sidecars: Sidecars,
 }
 
-pub const META_FORMAT: &str = "zenfer-bundle";
+pub const META_FORMAT: &str = "zinfer-bundle";
 pub const META_VERSION: u32 = 1;
-pub const META_FILE: &str = "zenfer_meta.json";
+pub const META_FILE: &str = "zinfer_meta.json";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuantSpec {
@@ -793,10 +796,10 @@ pub struct Sidecars {
     pub tokenizer: Option<String>,
 }
 
-impl ZenferMeta {
+impl ZinferMeta {
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.format == META_FORMAT, "not a zenfer bundle (format {:?})", self.format);
-        ensure!(self.version == META_VERSION, "unsupported zenfer bundle version {}", self.version);
+        ensure!(matches!(self.format.as_str(), META_FORMAT | "zenfer-bundle"), "not a zinfer bundle (format {:?})", self.format);
+        ensure!(self.version == META_VERSION, "unsupported zinfer bundle version {}", self.version);
         ensure!(self.quant.group_size == 128, "only group-128 quantisation is supported");
         ensure!(!self.weights.is_empty(), "bundle lists no weight shards");
         self.arch.validate()
