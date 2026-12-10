@@ -475,6 +475,9 @@ unsafe extern "C" {
         scale: f32,
         sealkv_sink: *const c_void,
         sealkv_tail: *const c_void,
+        current_k: *const f32,
+        current_v: *const f32,
+        ld_kv: c_int,
         out: *mut f32,
         ld_out: c_int,
         stream: cudaStream_t,
@@ -683,7 +686,12 @@ unsafe extern "C" {
         threshold: f32,
         stream: cudaStream_t,
     ) -> c_int;
+    pub fn zf_workspace_norm(x: *const f32, w: *const f32, t: c_int, hc: c_int, d: c_int, stride: c_int, offset: c_int, eps: f32, out: *mut f32, stream: cudaStream_t) -> c_int;
+    pub fn zf_workspace_finish(out: *mut f32, x: *const f32, norm_prev: *const f32, delta: *const f32, g: *const f32, k: *const f32, t: c_int, hc: c_int, d: c_int, eps: f32, entry: c_int, stream: cudaStream_t) -> c_int;
+    pub fn zf_workspace_syndrome(x: *const f32, t: c_int, hc: c_int, d: c_int, out: *mut f32, stream: cudaStream_t) -> c_int;
+    pub fn zf_workspace_select(out: *mut f32, early: *const f32, syndrome: *const f32, tau: f32, t: c_int, width: c_int, stream: cudaStream_t) -> c_int;
     pub fn zf_workspace_contrast(out: *mut f32, first: *const f32, syndrome: *const f32, tau: f32, omega: f32, t: c_int, hc: c_int, d: c_int, stream: cudaStream_t) -> c_int;
+    pub fn zf_workspace_remap(cu: *const i32, token_seq: *const i32, token_slot: *const i32, positions: *const i32, t: c_int, max_blocks: c_int, shadow_base: c_int, table: *mut i32, mapping: *mut i32, stream: cudaStream_t) -> c_int;
     pub fn zf_orthogonalize(res: *mut f32, v: *const f32, strength: f32, t: c_int, hc: c_int, d: c_int, stream: cudaStream_t) -> c_int;
     pub fn zf_wsp_steer(
         res: *mut f32,

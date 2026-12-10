@@ -353,6 +353,9 @@ pub enum QuantRecipe {
     /// DuoRate-22GB: W4 on `mlp.experts.down`, attn, GDN, shared, `lm_head`, MTP; BF16 on HC/PLE; W3 on mid `[4..36)` `gate_up`.
     #[serde(rename = "duorate_22gb")]
     DuoRate22Gb,
+    /// DuoRate HQ: BF16 dense attention, mixers, shared experts and MTP; W3/W4 routed experts.
+    #[serde(rename = "duorate_hq_bf16")]
+    DuoRateHqBf16,
     /// HQ dense BF16 with exclusively W4 group-128 routed experts.
     #[serde(rename = "duorate_w4_hq")]
     DuoRateW4Hq,
@@ -368,6 +371,9 @@ pub enum LoopMode {
     /// Block loop (`HyperConnectionLoopAttnRes`): the whole core block runs `R` passes.
     #[serde(rename = "block")]
     Block,
+    /// Gated workspace super-period; only the anchor pass commits cache state.
+    #[serde(rename = "gated_workspace")]
+    GatedWorkspace,
 }
 
 /// Adaptive per-layer halting (`extra_body.halt_mode`).
@@ -382,6 +388,9 @@ pub enum HaltMode {
     /// Hard `p >= threshold` blend; a layer stops looping once every sequence has halted.
     #[serde(rename = "early_exit")]
     EarlyExit,
+    /// Zero-parameter four-stream HC residual syndrome.
+    #[serde(rename = "syndrome", alias = "auto")]
+    Syndrome,
 }
 
 impl HaltMode {
@@ -390,6 +399,7 @@ impl HaltMode {
             "off" | "none" => Some(Self::Off),
             "soft" => Some(Self::Soft),
             "early_exit" | "early-exit" | "hard" => Some(Self::EarlyExit),
+            "syndrome" | "auto" => Some(Self::Syndrome),
             _ => None,
         }
     }
@@ -398,6 +408,7 @@ impl HaltMode {
             Self::Off => "off",
             Self::Soft => "soft",
             Self::EarlyExit => "early_exit",
+            Self::Syndrome => "syndrome",
         }
     }
 }
@@ -514,6 +525,7 @@ impl LoopConfig {
             c.mode = match m {
                 "uploop" => LoopMode::UpLoop,
                 "block" | "block_loop" => LoopMode::Block,
+                "gated_workspace" => LoopMode::GatedWorkspace,
                 other => bail!("unknown loop_mode {other:?}"),
             };
         }
@@ -622,6 +634,7 @@ pub fn default_cram_checkpoints(core_start: usize, core_end: usize) -> Vec<usize
 ///
 /// - GDN layers own cache layers `0..n_linear` for round 0 (in physical order). Core GDN layers get
 ///   one isolated extra cache layer per extra round: `n_linear + (r - 1) * n_core_linear + j`.
+///   Gated-workspace `commit_p1` uses only the round-0 cache; previews write to scratch.
 /// - Full-attention layers own KV cache layers `0..n_full`; every round of a core QSA layer reuses
 ///   its single slot (LoopMax: 0 extra KV). The MTP layer (if any) is KV cache layer `n_full`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -634,6 +647,7 @@ pub struct SlotMap {
     core_linear_index: Vec<Option<usize>>,
     full_index: Vec<Option<usize>>,
     has_mtp: bool,
+    commit_p1: bool,
 }
 
 impl SlotMap {
@@ -668,16 +682,17 @@ impl SlotMap {
             core_linear_index,
             full_index,
             has_mtp: arch.mtp_layers > 0,
+            commit_p1: lp.is_some_and(|l| l.mode == LoopMode::GatedWorkspace),
         }
     }
 
     /// Total recurrent cache layers (`n_linear + (max_loops - 1) * n_core_linear`): 60 for Hua-35B R=3.
     pub fn n_gdn_cache_layers(&self) -> usize {
-        self.n_linear + (self.max_loops - 1) * self.n_core_linear
+        self.n_linear + self.n_extra_gdn_slots()
     }
     /// Isolated extra GDN slots added by looping (30 for Hua-35B R=3).
     pub fn n_extra_gdn_slots(&self) -> usize {
-        (self.max_loops - 1) * self.n_core_linear
+        if self.commit_p1 { 0 } else { (self.max_loops - 1) * self.n_core_linear }
     }
     /// Total KV cache layers (`n_full` + MTP).
     pub fn n_kv_cache_layers(&self) -> usize {
@@ -696,6 +711,7 @@ impl SlotMap {
         }
         let j = self.core_linear_index[layer].expect("looped round of a non-core layer");
         assert!(round < self.max_loops, "round {round} exceeds the provisioned max_loops {}", self.max_loops);
+        if self.commit_p1 { return Some(base); }
         Some(self.n_linear + (round - 1) * self.n_core_linear + j)
     }
 
@@ -745,6 +761,11 @@ pub fn layer_schedule(arch: &ArchConfig, lp: Option<&LoopConfig>, num_loops: usi
                 for layer in lp.core_start..lp.core_end {
                     steps.push(LayerStep { layer, round, gate_index: None, cram_after: layer == lp.core_end - 1 });
                 }
+            }
+        }
+        LoopMode::GatedWorkspace => {
+            for round in 0..r {
+                steps.extend((lp.core_start..lp.core_end).map(|layer| LayerStep { layer, round, gate_index: None, cram_after: false }));
             }
         }
     }

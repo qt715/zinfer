@@ -46,12 +46,20 @@ pub struct StepSeq<'a> {
     pub all_logits: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StepOptions {
     pub num_loops: usize,
     pub halt_mode: HaltMode,
+    pub tau_p1: f32,
+    pub tau_p2: f32,
     /// None inherits the workspace sidecar setting.
     pub loop_cd_omega: Option<f32>,
+}
+
+impl Default for StepOptions {
+    fn default() -> Self {
+        Self { num_loops: 1, halt_mode: HaltMode::Off, tau_p1: crate::model::workspace::TAU_P1, tau_p2: crate::model::workspace::TAU_P2, loop_cd_omega: None }
+    }
 }
 
 /// Row offsets of each sequence in the forward's logits and token rows.
@@ -59,6 +67,8 @@ pub struct StepOptions {
 pub struct ForwardOut {
     pub logit_row0: Vec<usize>,
     pub token_row0: Vec<usize>,
+    /// Per sequence, number of tokens selecting each of the three core exits.
+    pub pass_counts: Vec<[usize; 3]>,
 }
 
 /// MTP over the rows `token_row0..token_row0 + next_tokens.len()` of the last main forward,
@@ -165,6 +175,7 @@ pub trait ModelRunner: PoolBackend {
     fn default_loops(&self) -> usize;
     fn has_mtp(&self) -> bool;
     fn can_snapshot(&self) -> bool;
+    fn cacheable_prefix(&self, _opts: &StepOptions) -> bool { true }
     fn forward(&mut self, seqs: &[StepSeq<'_>], opts: &StepOptions) -> Result<ForwardOut>;
     fn process_logits(&mut self, src: LogitsSource, reqs: &[RowRequest<'_>]) -> Result<Vec<RowResult>>;
     fn process_logits_with_confidence(&mut self, src: LogitsSource, reqs: &[RowRequest<'_>]) -> Result<Vec<(RowResult, Option<ConfidenceStats>)>> {
@@ -172,8 +183,12 @@ pub trait ModelRunner: PoolBackend {
     }
     fn mtp_extend(&mut self, seqs: &[MtpSeq<'_>]) -> Result<()>;
     fn mtp_step(&mut self, slots: &[usize], tokens: &[u32], positions: &[usize]) -> Result<()>;
+    /// Discard speculative MTP cache writes after drafting.
+    fn finish_mtp_drafts(&mut self, _slot: usize) -> Result<()> { Ok(()) }
     fn snapshot(&mut self, slot: usize) -> Result<()>;
     fn restore(&mut self, slot: usize) -> Result<()>;
+    /// Commit a fully accepted speculative verification.
+    fn commit_spec(&mut self, _slot: usize) {}
     /// Whether short all-logits forwards with these options retain exact recurrent prefixes.
     fn can_restore_prefix(&self, _opts: &StepOptions) -> bool {
         false
@@ -214,6 +229,7 @@ pub struct GenResult {
     pub dry_penalized_steps: usize,
     pub spec_drafted: usize,
     pub spec_accepted: usize,
+    pub pass_counts: [usize; 3],
     pub self_certainty_mean: Option<f64>,
     pub self_certainty_min_win64: Option<f64>,
     pub deepconf_mean: Option<f64>,
@@ -221,6 +237,10 @@ pub struct GenResult {
 }
 
 impl GenResult {
+    pub fn avg_passes(&self) -> f64 {
+        let n: usize = self.pass_counts.iter().sum();
+        (self.pass_counts[0] + 2*self.pass_counts[1] + 3*self.pass_counts[2]) as f64 / n.max(1) as f64
+    }
     /// Mean tokens emitted per verification step (1.0 without speculation).
     pub fn mean_accepted(&self) -> f64 {
         if self.spec_drafted == 0 { 1.0 } else { 1.0 + self.spec_accepted as f64 * SPEC_DRAFT as f64 / self.spec_drafted as f64 }
@@ -239,6 +259,8 @@ pub struct GenRequest {
     pub starts_in_think: bool,
     pub num_loops: usize,
     pub halt_mode: HaltMode,
+    pub tau_p1: f32,
+    pub tau_p2: f32,
     pub loop_cd_omega: Option<f32>,
     pub spec_mode: SpecMode,
     pub max_new_tokens: usize,
@@ -294,6 +316,7 @@ struct ActiveReq {
     drafts: Vec<u32>,
     spec_drafted: usize,
     spec_accepted: usize,
+    pass_counts: [usize; 3],
     confidence: ConfidenceHistory,
     pending_confidence: Option<ConfidenceStats>,
     t_submit: Instant,
@@ -304,10 +327,13 @@ struct ActiveReq {
 
 impl ActiveReq {
     fn opts(&self) -> StepOptions {
-        StepOptions { num_loops: self.num_loops, halt_mode: self.req.halt_mode }
+        StepOptions { num_loops: self.num_loops, halt_mode: self.req.halt_mode, tau_p1: self.req.tau_p1, tau_p2: self.req.tau_p2, loop_cd_omega: self.req.loop_cd_omega }
     }
-    fn group_key(&self) -> (usize, HaltMode, SpecMode) {
-        (self.num_loops, self.req.halt_mode, self.spec)
+    fn group_key(&self) -> (StepOptions, SpecMode) {
+        (self.opts(), self.spec)
+    }
+    fn record_passes(&mut self, counts: [usize; 3]) {
+        for (e, c) in self.pass_counts.iter_mut().zip(counts) { *e += c; }
     }
 }
 
@@ -401,6 +427,7 @@ impl<R: ModelRunner> Worker<R> {
             drafts: Vec::with_capacity(SPEC_DRAFT),
             spec_drafted: 0,
             spec_accepted: 0,
+            pass_counts: [0; 3],
             confidence: ConfidenceHistory::default(),
             pending_confidence: None,
             t_submit,
@@ -468,6 +495,7 @@ impl<R: ModelRunner> Worker<R> {
             dry_penalized_steps: a.state.dry_penalized_steps,
             spec_drafted: a.spec_drafted,
             spec_accepted: a.spec_accepted,
+            pass_counts: a.pass_counts,
             self_certainty_mean: a.confidence.mean(0),
             self_certainty_min_win64: a.confidence.min_mean(0),
             deepconf_mean: a.confidence.mean(1),
@@ -658,7 +686,10 @@ impl<R: ModelRunner> Worker<R> {
                 continue;
             }
             let mut a = self.new_active(req, t_submit);
-            match self.pool.acquire_slot(&a.req.prompt_ids, a.num_loops, false) {
+            // A gated workspace chunk can have different coda states across
+            // chunk boundaries or syndrome thresholds; don't reuse its radix cache.
+            let uncacheable = !self.pool.backend.cacheable_prefix(&a.opts());
+            match self.pool.acquire_slot(&a.req.prompt_ids, a.num_loops, uncacheable) {
                 Ok(Some((slot, matched))) => {
                     a.slot = slot;
                     a.cached_tokens = matched;
@@ -752,6 +783,7 @@ impl<R: ModelRunner> Worker<R> {
         let mut done_rows = Vec::new();
         let mut ok = Vec::new();
         for (bi, (mut a, end)) in ready.into_iter().enumerate() {
+            a.record_passes(out.pass_counts[bi]);
             let chunk = &a.req.prompt_ids[a.prefill_cursor..end];
             {
                 let s = self.pool.slot_mut(a.slot);
@@ -874,7 +906,7 @@ impl<R: ModelRunner> Worker<R> {
             tok = argmax(self.runner())?;
             a.drafts.push(tok);
         }
-        Ok(())
+        self.runner().finish_mtp_drafts(a.slot)
     }
 
     // ------------------------------------------------------------------------------------
@@ -900,7 +932,7 @@ impl<R: ModelRunner> Worker<R> {
         }
         while !work.is_empty() {
             let key = work[0].group_key();
-            let spec = key.2;
+            let spec = key.1;
             let per = if spec == SpecMode::Off { max_rows } else { (max_rows / (SPEC_DRAFT + 1)).max(1) };
             let mut group_len = 1;
             for i in 1..work.len() {
@@ -972,7 +1004,8 @@ impl<R: ModelRunner> Worker<R> {
                 .collect();
             self.pool.backend.forward(&seqs, &opts)?
         };
-        for a in reqs.iter() {
+        for (a, counts) in reqs.iter_mut().zip(out.pass_counts.iter().copied()) {
+            a.record_passes(counts);
             let s = self.pool.slot_mut(a.slot);
             s.seq_len += 1;
             s.tokens.push(a.last_tok);
@@ -991,7 +1024,7 @@ impl<R: ModelRunner> Worker<R> {
             self.ensure_room(a, SPEC_DRAFT + 2)?;
         }
         let save_prefixes = self.runner().can_restore_prefix(&opts);
-        if !save_prefixes || spec == SpecMode::LoopMax {
+        if spec == SpecMode::LoopMax {
             for a in reqs.iter() {
                 self.runner().snapshot(a.slot)?;
             }
@@ -1001,6 +1034,12 @@ impl<R: ModelRunner> Worker<R> {
             for a in reqs.iter() {
                 self.runner().restore(a.slot)?;
             }
+        }
+        if !save_prefixes {
+            // CRAM and adaptive halting aggregate across a sequence. A
+            // multi-row verification changes the target distribution even
+            // when every draft is accepted.
+            return self.decode_spec_serial(reqs, spec, &opts);
         }
         // Verify [last, d1..dk] for every sequence in one forward.
         let inputs: Vec<([u32; SPEC_DRAFT + 1], usize)> = reqs.iter().map(|a| {
@@ -1020,6 +1059,8 @@ impl<R: ModelRunner> Worker<R> {
                 .collect();
             self.pool.backend.forward(&seqs, &opts)?
         };
+        for (a, counts) in reqs.iter_mut().zip(out.pass_counts.iter().copied()) { a.record_passes(counts); }
+        // Continue with acceptance using the retained logits.
         // Sequential acceptance: sample the target at row i; accept draft i while it matches.
         let n = reqs.len();
         for a in reqs.iter() {
@@ -1029,6 +1070,7 @@ impl<R: ModelRunner> Worker<R> {
         let mut emitted = vec![[0u32; SPEC_DRAFT + 1]; n];
         let mut emitted_len = vec![0usize; n];
         let mut open: Vec<bool> = vec![true; n];
+        let mut alive = vec![true; n];
         for i in 0..=SPEC_DRAFT {
             let idx: Vec<usize> = (0..n).filter(|&b| open[b] && i < inputs[b].1).collect();
             if idx.is_empty() {
@@ -1050,14 +1092,14 @@ impl<R: ModelRunner> Worker<R> {
             for (&b, &tok) in idx.iter().zip(&sampled) {
                 emitted[b][emitted_len[b]] = tok;
                 emitted_len[b] += 1;
-                let accepted = i < reqs[b].drafts.len() && reqs[b].drafts[i] == tok && !self.stop_ids.contains(&tok);
+                alive[b] = self.emit(&mut reqs[b], tok);
+                let accepted = alive[b] && i < reqs[b].drafts.len() && reqs[b].drafts[i] == tok;
                 if !accepted {
                     open[b] = false;
                 }
             }
         }
         // `tokens` gained the accepted drafts above; bring seq_len / tokens to [last, d1..da].
-        let mut rerun = Vec::new();
         for (b, a) in reqs.iter_mut().enumerate() {
             let acc = emitted_len[b] - 1;
             a.spec_drafted += 1;
@@ -1066,72 +1108,70 @@ impl<R: ModelRunner> Worker<R> {
             let base = s.seq_len;
             s.tokens.truncate(base);
             s.tokens.extend_from_slice(&inputs[b].0[..acc + 1]);
+            s.seq_len += acc + 1;
             if acc < a.drafts.len() {
-                if save_prefixes {
-                    self.runner().restore_prefix(a.slot, acc)?;
-                } else {
-                    rerun.push(b);
-                }
+                self.runner().restore_prefix(a.slot, acc)?;
+            } else {
+                self.runner().commit_spec(a.slot);
             }
-        }
-        // Exact-prefix restores leave the verify residuals intact. For fallback reruns, consume
-        // every other sequence's verify rows before the next main forward overwrites them.
-        if spec == SpecMode::Mtp {
-            for b in 0..n {
-                if rerun.contains(&b) {
-                    continue;
-                }
-                let a = &reqs[b];
-                let start = self.pool.slot(a.slot).seq_len + 1;
+            if spec == SpecMode::Mtp && alive[b] {
                 let next = &emitted[b][..emitted_len[b]];
-                self.mtp_extend_rows(a, out.token_row0[b], next, start)?;
-                let last_pos = start + next.len() - 1;
-                self.mtp_drafts(&mut reqs[b], last_pos)?;
+                self.mtp_extend_rows(a, out.token_row0[b], next, base + 1)?;
+                self.mtp_drafts(a, base + next.len())?;
             }
         }
-        if !rerun.is_empty() {
-            for &b in &rerun {
-                let slot = reqs[b].slot;
-                self.runner().restore(slot)?;
-            }
-            let seqs: Vec<StepSeq<'_>> = rerun
-                .iter()
-                .map(|&b| {
-                    let s = &self.pool.slots[reqs[b].slot];
-                    StepSeq { slot: reqs[b].slot, tokens: &inputs[b].0[..emitted_len[b]], start_pos: s.seq_len, prev: &s.tokens[..s.seq_len], all_logits: false }
-                })
-                .collect();
-            let re_out = self.pool.backend.forward(&seqs, &opts)?;
-            if spec == SpecMode::Mtp {
-                for (j, &b) in rerun.iter().enumerate() {
+        Ok(alive)
+    }
+
+    /// Non-prefix-causal loop schedules must verify with ordinary one-token
+    /// target forwards. Consume MTP residuals before the next target forward.
+    fn decode_spec_serial(&mut self, reqs: &mut [ActiveReq], spec: SpecMode, opts: &StepOptions) -> Result<Vec<bool>> {
+        let mut open = vec![true; reqs.len()];
+        let mut alive = open.clone();
+        for a in reqs.iter_mut() {
+            a.spec_drafted += 1;
+        }
+        for i in 0..=SPEC_DRAFT {
+            let idx: Vec<usize> = (0..reqs.len()).filter(|&b| open[b]).collect();
+            if idx.is_empty() { break; }
+            let out = {
+                let seqs: Vec<_> = idx.iter().map(|&b| {
                     let a = &reqs[b];
-                    let start = self.pool.slot(a.slot).seq_len + 1;
-                    let next = &emitted[b][..emitted_len[b]];
-                    self.mtp_extend_rows(a, re_out.token_row0[j], next, start)?;
-                    let last_pos = start + next.len() - 1;
-                    self.mtp_drafts(&mut reqs[b], last_pos)?;
+                    let s = &self.pool.slots[a.slot];
+                    StepSeq { slot: a.slot, tokens: std::slice::from_ref(&a.last_tok), start_pos: s.seq_len, prev: &s.tokens, all_logits: false }
+                }).collect();
+                self.pool.backend.forward(&seqs, opts)?
+            };
+            for (j, &b) in idx.iter().enumerate() {
+                let a = &mut reqs[b];
+                a.record_passes(out.pass_counts[j]);
+                let s = self.pool.slot_mut(a.slot);
+                s.tokens.push(a.last_tok);
+                s.seq_len += 1;
+            }
+            let sampled = {
+                let mut refs: Vec<_> = reqs.iter_mut().enumerate().filter(|(b, _)| open[*b]).map(|(_, a)| a).collect();
+                self.sample_rows(LogitsSource::Main, &mut refs, &out.logit_row0)?
+            };
+            for (j, (&b, &tok)) in idx.iter().zip(&sampled).enumerate() {
+                let a = &mut reqs[b];
+                alive[b] = self.emit(a, tok);
+                let accept = alive[b] && a.drafts.get(i) == Some(&tok);
+                if accept { a.spec_accepted += 1; }
+                open[b] = accept;
+                if spec == SpecMode::Mtp && alive[b] {
+                    let pos = self.pool.slot(a.slot).seq_len;
+                    self.mtp_extend_rows(a, out.token_row0[j], &[tok], pos)?;
+                    if !accept { self.mtp_drafts(a, pos)?; }
                 }
             }
-        }
-        let mut alive = Vec::with_capacity(n);
-        for (b, a) in reqs.iter_mut().enumerate() {
-            let processed = emitted_len[b];
-            self.pool.slot_mut(a.slot).seq_len += processed;
-            let mut keep = true;
-            for &t in &emitted[b][..processed] {
-                if !self.emit(a, t) {
-                    keep = false;
-                    break;
-                }
-            }
-            alive.push(keep);
         }
         Ok(alive)
     }
 
     /// LoopMax drafting: `SPEC_DRAFT` greedy single-token forwards at `R = 1`.
     fn loopmax_drafts(&mut self, reqs: &mut [ActiveReq], halt_mode: HaltMode) -> Result<()> {
-        let fast = StepOptions { num_loops: 1, halt_mode };
+        let fast = StepOptions { num_loops: 1, halt_mode, ..reqs[0].opts() };
         let mut cur: Vec<u32> = reqs.iter().map(|a| a.last_tok).collect();
         for a in reqs.iter_mut() {
             a.drafts.clear();

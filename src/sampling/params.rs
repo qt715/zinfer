@@ -79,8 +79,8 @@ pub struct SamplingParams {
 impl Default for SamplingParams {
     fn default() -> Self {
         Self {
-            temperature: 0.30,
-            code_temperature: Some(0.30),
+            temperature: 1.0,
+            code_temperature: None,
             top_p: 0.95,
             top_k: 20,
             min_p: 0.0,
@@ -91,7 +91,7 @@ impl Default for SamplingParams {
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             penalty_window: 256,
-            dry_multiplier: 0.35,
+            dry_multiplier: 0.0,
             dry_base: 1.75,
             dry_allowed_length: 6,
             dry_penalty_last_n: 1024,
@@ -170,9 +170,9 @@ impl SamplingParams {
     }
 
     pub fn from_env_defaults(o: &SamplingOverrides, env: &dyn EnvSource) -> Self {
-        let req_temp = o.temperature.unwrap_or_else(|| env_f(env, "DEFAULT_TEMPERATURE", 0.30));
+        let req_temp = o.temperature.unwrap_or_else(|| env_f(env, "DEFAULT_TEMPERATURE", 1.0));
         let sampled = req_temp > 0.0;
-        let env_code_t_raw = env_get(env, "DEFAULT_CODE_TEMP").unwrap_or_else(|| "0.30".into());
+        let env_code_t_raw = env_get(env, "DEFAULT_CODE_TEMP").unwrap_or_else(|| "off".into());
         let code_temperature = if let Some(c) = o.code_temperature {
             Some(c)
         } else if sampled && !matches!(env_code_t_raw.trim(), "" | "none" | "off" | "-1") {
@@ -193,7 +193,7 @@ impl SamplingParams {
             presence_penalty: o.presence_penalty.unwrap_or_else(|| if sampled { env_f(env, "DEFAULT_PRESENCE_PENALTY", 0.0) } else { 0.0 }),
             frequency_penalty: o.frequency_penalty.unwrap_or_else(|| if sampled { env_f(env, "DEFAULT_FREQ_PENALTY", 0.0) } else { 0.0 }),
             penalty_window: 256,
-            dry_multiplier: o.dry_multiplier.unwrap_or_else(|| if sampled { env_f(env, "DEFAULT_DRY_MULTIPLIER", 0.35) } else { 0.0 }),
+            dry_multiplier: o.dry_multiplier.unwrap_or_else(|| if sampled { env_f(env, "DEFAULT_DRY_MULTIPLIER", 0.0) } else { 0.0 }),
             dry_base: o.dry_base.unwrap_or_else(|| env_f(env, "DEFAULT_DRY_BASE", 1.75)),
             dry_allowed_length: o.dry_allowed_length.unwrap_or_else(|| env_i(env, "DEFAULT_DRY_ALLOWED_LEN", 6).max(0) as usize),
             dry_penalty_last_n: o.dry_penalty_last_n.unwrap_or_else(|| env_i(env, "DEFAULT_DRY_LAST_N", 1024).max(0) as usize),

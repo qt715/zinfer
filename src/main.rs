@@ -39,7 +39,14 @@ enum Command {
 struct EngineArgs {
     #[arg(long, env = "ZINFER_BUNDLE")]
     bundle: PathBuf,
-    #[arg(long, default_value_t = 0, env = "ZENFER_GPU")]
+    /// RapidMLX v3 gated workspace sidecar directory or tensors file.
+    #[arg(long)]
+    loop_sidecar: Option<PathBuf>,
+    #[arg(long, default_value_t = zinfer::model::workspace::TAU_P1, allow_hyphen_values = true)]
+    tau_p1: f32,
+    #[arg(long, default_value_t = zinfer::model::workspace::TAU_P2, allow_hyphen_values = true)]
+    tau_p2: f32,
+    #[arg(long, default_value_t = 0, env = "ZINFER_GPU")]
     gpu: i32,
     /// Refuse to start unless the GPU sits on this PCI bus id.
     #[arg(long)]
@@ -84,8 +91,8 @@ struct ServeArgs {
     db: Option<PathBuf>,
     #[arg(long)]
     default_loops: Option<usize>,
-    #[arg(long, default_value = "off", value_parser = parse_halt)]
-    halt_mode: HaltMode,
+    #[arg(long, value_parser = parse_halt)]
+    halt_mode: Option<HaltMode>,
     #[arg(long, default_value = "mtp", value_parser = parse_spec)]
     spec_mode: SpecMode,
     #[arg(long, default_value_t = 256)]
@@ -120,7 +127,7 @@ fn parse_kv(s: &str) -> Result<KvDtype, String> {
     KvDtype::parse(s).ok_or_else(|| format!("unknown kv dtype {s:?} (f16, q8, q4, sealkv3, sealkv2)"))
 }
 fn parse_halt(s: &str) -> Result<HaltMode, String> {
-    HaltMode::parse(s).ok_or_else(|| format!("unknown halt mode {s:?} (off, soft, early_exit)"))
+    HaltMode::parse(s).ok_or_else(|| format!("unknown halt mode {s:?} (off, soft, early_exit, syndrome/auto)"))
 }
 fn parse_spec(s: &str) -> Result<SpecMode, String> {
     SpecMode::parse(s).ok_or_else(|| format!("unknown spec mode {s:?} (off, mtp, loopmax)"))
@@ -140,6 +147,8 @@ impl EngineArgs {
             spec_snapshots: spec,
             cuda_graphs: !self.no_cuda_graphs,
             disable_loop: self.no_loop,
+            tau_p1: self.tau_p1,
+            tau_p2: self.tau_p2,
         }
     }
 
@@ -152,12 +161,13 @@ impl EngineArgs {
             dev.sm_count,
             dev.free_mem as f64 / (1u64 << 30) as f64
         );
-        let bundle = Bundle::open(&self.bundle).with_context(|| format!("opening bundle {}", self.bundle.display()))?;
+        let bundle = Bundle::open_with_sidecar(&self.bundle, self.loop_sidecar.as_deref()).with_context(|| format!("opening bundle {}", self.bundle.display()))?;
         Engine::load(&bundle, self.engine_config(spec))
     }
 }
 
 fn wsp_from_bundle(bundle: &Bundle) -> Result<Option<SharedWsp>> {
+    if bundle.workspace.is_some() { return Ok(None); }
     let Some(lp) = bundle.loop_cfg.as_ref().filter(|_| bundle.has_loop_modules()) else { return Ok(None) };
     let (m, c, d) = (lp.cram_slots, lp.cram_classes, bundle.arch().hidden_size);
     let k_raw = bundle.loop_f32("cram.K_raw")?;
@@ -177,7 +187,7 @@ fn tokenizer_path(args: &ServeArgs, bundle: &Bundle) -> Result<PathBuf> {
 fn serve(args: ServeArgs) -> Result<()> {
     // CPU-side metadata (tokenizer, WSP initial state) comes from a host-only bundle open; the GPU
     // worker opens it again on its own thread, where the CUDA context lives.
-    let bundle = Bundle::open(&args.engine.bundle)?;
+    let bundle = Bundle::open_with_sidecar(&args.engine.bundle, args.engine.loop_sidecar.as_deref())?;
     let arch = bundle.arch().clone();
     let tok_path = tokenizer_path(&args, &bundle)?;
     let tokenizer =
@@ -194,6 +204,7 @@ fn serve(args: ServeArgs) -> Result<()> {
     let max_loops = bundle.loop_cfg.as_ref().filter(|_| !args.engine.no_loop).map_or(1, |l| l.max_loops);
     let default_loops =
         args.default_loops.unwrap_or_else(|| bundle.loop_cfg.as_ref().filter(|_| !args.engine.no_loop).map_or(1, |l| l.loop_steps));
+    let default_halt = args.halt_mode.unwrap_or(if !args.engine.no_loop && bundle.workspace.is_some() { HaltMode::Syndrome } else { HaltMode::Off });
     drop(bundle);
 
     let store = args.db.as_deref().map(Store::open).transpose()?.map(Arc::new);
@@ -214,7 +225,9 @@ fn serve(args: ServeArgs) -> Result<()> {
         max_ctx: args.engine.max_ctx,
         default_loops: default_loops.clamp(1, max_loops),
         max_loops,
-        default_halt: args.halt_mode,
+        default_halt,
+        tau_p1: args.engine.tau_p1,
+        tau_p2: args.engine.tau_p2,
         default_spec: args.spec_mode,
     };
     let state = server::app_state(cfg, batcher, tokenizer, registry, store, wsp, arch.eos_token_id);
@@ -266,14 +279,14 @@ fn dump_logits(args: DumpArgs) -> Result<()> {
     cfg.max_logit_rows = if args.all_rows { args.tokens.len() } else { 1 };
     let dev = select_device(ea.gpu, ea.require_pci.as_deref())?;
     eprintln!("[zinfer] GPU {} ({})", dev.index, dev.pci_bus_id);
-    let bundle = Bundle::open(&ea.bundle)?;
+    let bundle = Bundle::open_with_sidecar(&ea.bundle, ea.loop_sidecar.as_deref())?;
     let mut engine = Engine::load(&bundle, cfg)?;
     let blocks: Vec<u32> = (0..(args.tokens.len().div_ceil(16)) as u32).collect();
     zinfer::scheduler::pool::PoolBackend::set_block_table(&mut engine, 0, 0, &blocks)?;
     zinfer::scheduler::pool::PoolBackend::zero_recurrent(&mut engine, 0)?;
     let num_loops = args.num_loops.unwrap_or_else(|| engine.loop_cfg.as_ref().map_or(1, |l| l.loop_steps));
     let seqs = [StepSeq { slot: 0, tokens: &args.tokens, start_pos: 0, prev: &[], all_logits: args.all_rows }];
-    engine.forward_seqs(&seqs, &StepOptions { num_loops, halt_mode: args.halt_mode })?;
+    engine.forward_seqs(&seqs, &StepOptions { num_loops, halt_mode: args.halt_mode, tau_p1: ea.tau_p1, tau_p2: ea.tau_p2, ..Default::default() })?;
     let logits = engine.logits_to_host()?;
     let rows = if args.all_rows { args.tokens.len() } else { 1 };
     write_npy(&args.out, &[rows, engine.arch.vocab_size], &logits)?;

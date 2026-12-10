@@ -44,6 +44,7 @@ fn config(kv: KvDtype, graphs: bool, disable_loop: bool) -> EngineConfig {
         spec_snapshots: true,
         cuda_graphs: graphs,
         disable_loop,
+        ..EngineConfig::default()
     }
 }
 
@@ -66,7 +67,7 @@ fn prompt(n: usize, salt: u32) -> Vec<u32> {
 }
 
 fn opts(num_loops: usize) -> StepOptions {
-    StepOptions { num_loops, halt_mode: HaltMode::Off }
+    StepOptions { num_loops, halt_mode: HaltMode::Off, ..Default::default() }
 }
 
 fn forward_logits(e: &mut Engine, slot: usize, tokens: &[u32], start: usize, prev: &[u32], all: bool, o: StepOptions) -> Vec<f32> {
@@ -151,7 +152,7 @@ fn cuda_graph_decode_matches_eager_and_snapshots_restore() {
             // Decode steps 1 and 2 replay the graph captured at step 0 when graphs are on.
             let p = 29 + step;
             let t = [toks[29] + step as u32];
-            rows.push(forward_logits(&mut e, 2, &t, p, &toks[..29], false, StepOptions { num_loops: 3, halt_mode: HaltMode::Soft }));
+            rows.push(forward_logits(&mut e, 2, &t, p, &toks[..29], false, StepOptions { num_loops: 3, halt_mode: HaltMode::Soft, ..Default::default() }));
         }
         e.snapshot_slot(2).unwrap();
         let a = forward_logits(&mut e, 2, &[7], 32, &toks, false, opts(3));
@@ -224,7 +225,7 @@ fn looped_stack_is_deterministic_and_depth_dependent() {
         let mut results = Vec::new();
         for (loops, halt) in [(3, HaltMode::Off), (3, HaltMode::Off), (1, HaltMode::Off), (3, HaltMode::Soft), (3, HaltMode::EarlyExit)] {
             e.zero_recurrent(0).unwrap();
-            let l = forward_logits(&mut e, 0, &toks, 0, &[], false, StepOptions { num_loops: loops, halt_mode: halt });
+            let l = forward_logits(&mut e, 0, &toks, 0, &[], false, StepOptions { num_loops: loops, halt_mode: halt, ..Default::default() });
             assert!(l.iter().all(|x| x.is_finite()), "{mode:?} R={loops} {halt:?} produced non-finite logits");
             results.push(last_row(&l, v).to_vec());
         }
@@ -411,9 +412,9 @@ fn hua_width_layers_chunk_prefill_matches_decode() {
     let mut e = load(dir.path(), config(KvDtype::Q8, true, false));
     for halt in [HaltMode::Off, HaltMode::Soft] {
         e.zero_recurrent(2).unwrap();
-        let l = forward_logits(&mut e, 2, &toks[..70], 0, &[], false, StepOptions { num_loops: 3, halt_mode: halt });
+        let l = forward_logits(&mut e, 2, &toks[..70], 0, &[], false, StepOptions { num_loops: 3, halt_mode: halt, ..Default::default() });
         assert!(l.iter().all(|x| x.is_finite()), "looped Hua-width stack produced non-finite logits ({halt:?})");
-        let d = forward_logits(&mut e, 2, &toks[70..71], 70, &toks[..70], false, StepOptions { num_loops: 3, halt_mode: halt });
+        let d = forward_logits(&mut e, 2, &toks[70..71], 70, &toks[..70], false, StepOptions { num_loops: 3, halt_mode: halt, ..Default::default() });
         assert!(d.iter().all(|x| x.is_finite()));
     }
 }
@@ -600,7 +601,8 @@ fn sealkv_bms_attention_parity_and_beats_naive_uniform() {
                 k_cache.ptr(), v_cache.ptr(), dtype.code(), bt_dev.as_ptr(), n_blocks as i32, 0,
                 q_seq.as_ptr(), q_seq.as_ptr(), q_cu.as_ptr(), q_pos.as_ptr(),
                 std::ptr::null(), std::ptr::null(), 0, 4, 1, hq as i32, hkv as i32, dim as i32,
-                1.0 / (dim as f32).sqrt(), sink.ptr(), tail.ptr(), out_dev.as_ptr(), (hq * dim) as i32, stream.raw(),
+                1.0 / (dim as f32).sqrt(), sink.ptr(), tail.ptr(), std::ptr::null(), std::ptr::null(), 0,
+                out_dev.as_ptr(), (hq * dim) as i32, stream.raw(),
             )
         };
         assert_eq!(rc, 0);
@@ -636,7 +638,7 @@ fn sealkv_bms_attention_parity_and_beats_naive_uniform() {
 
 /// End-to-end SealKV3/SealKV2 + zero-idx_raw Q8 idx_pool verification:
 /// block-aligned chunked prefill + decode matches single-shot with QSA selection, UpLoop R=3
-/// (Off/Soft/EarlyExit), and speculative prefix rollback crossing pool (`base=13`) and block (`base=31`) boundaries.
+/// (Off/Soft/EarlyExit), and speculative prefix rollback crossing pool and seal boundaries.
 #[test]
 fn sealkv_chunked_qsa_uploop_and_spec_rollback() {
     let _g = GPU.lock().unwrap();
@@ -659,8 +661,9 @@ fn sealkv_chunked_qsa_uploop_and_spec_rollback() {
             assert!(r < 2e-3, "{kv:?} pos {p}: block-aligned chunked/decode deviated from single-shot by {r}");
         }
 
-        // Speculative prefix restore crossing pool boundary (base=13 -> wraps idx_tail) and block boundary (base=31 -> wraps sealkv_tail).
-        for base in [13usize, 31usize] {
+        // Reject a draft that closes a block (29/30), accept the closing
+        // token (31), and cross the sink/index boundary (13).
+        for base in [13usize, 29usize, 30usize, 31usize] {
             for accepted in [0usize, 1usize, 2usize] {
                 for slot in 0..2 {
                     e.zero_recurrent(slot).unwrap();
@@ -668,9 +671,14 @@ fn sealkv_chunked_qsa_uploop_and_spec_rollback() {
                 }
                 let verify = [StepSeq { slot: 0, tokens: &toks[base..base + 4], start_pos: base, prev: &toks[..base], all_logits: true }];
                 e.forward_seqs(&verify, &opts(1)).unwrap();
+                let verified = e.logits_to_host().unwrap();
                 e.restore_prefix(0, accepted).unwrap();
                 let pos = base + accepted + 1;
-                forward_logits(&mut e, 1, &toks[base..pos], base, &toks[..base], false, opts(1));
+                for p in base..pos {
+                    let row = forward_logits(&mut e, 1, &toks[p..p + 1], p, &toks[..p], false, opts(1));
+                    let r = max_rel(&row, &verified[(p - base) * v..(p - base + 1) * v]);
+                    assert!(r < 2e-3, "{kv:?} base={base} verify pos={p}: a later draft changed the target logits by {r}");
+                }
                 let mut ctx = toks[..pos].to_vec();
                 for tok in [491u32, 492, 493, 494] {
                     let p = ctx.len();
@@ -688,9 +696,9 @@ fn sealkv_chunked_qsa_uploop_and_spec_rollback() {
         let mut e = load(dir.path(), config(kv, false, false));
         for halt in [HaltMode::Off, HaltMode::Soft, HaltMode::EarlyExit] {
             e.zero_recurrent(0).unwrap();
-            let l = forward_logits(&mut e, 0, &toks[..40], 0, &[], false, StepOptions { num_loops: 3, halt_mode: halt });
+            let l = forward_logits(&mut e, 0, &toks[..40], 0, &[], false, StepOptions { num_loops: 3, halt_mode: halt, ..Default::default() });
             assert!(l.iter().all(|x| x.is_finite()), "{kv:?} R=3 {halt:?} non-finite");
-            let d = forward_logits(&mut e, 0, &toks[40..41], 40, &toks[..40], false, StepOptions { num_loops: 3, halt_mode: halt });
+            let d = forward_logits(&mut e, 0, &toks[40..41], 40, &toks[..40], false, StepOptions { num_loops: 3, halt_mode: halt, ..Default::default() });
             assert!(d.iter().all(|x| x.is_finite()), "{kv:?} R=3 {halt:?} decode non-finite");
         }
     }
@@ -718,6 +726,7 @@ fn windowed_mtp_kv_wraps_past_4096_cleanly() {
             spec_snapshots: false,
             cuda_graphs: true,
             disable_loop: true,
+            ..EngineConfig::default()
         };
         select_device(gpu(), None).unwrap();
         let b = Bundle::open(dir.path()).unwrap();

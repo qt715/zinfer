@@ -23,10 +23,14 @@ fn tools() -> Vec<Value> {
 #[test]
 fn code_safe_defaults_and_environment() {
     let p = SamplingParams::default();
-    assert_eq!(p.temperature, 0.30);
-    assert_eq!(p.code_temperature, Some(0.30));
+    assert_eq!(p.temperature, 1.0);
+    assert_eq!(p.code_temperature, None);
+    assert_eq!(p.top_p, 0.95);
+    assert_eq!(p.top_k, 20);
+    assert_eq!(p.min_p, 0.0);
+    assert_eq!(p.repetition_penalty, 1.0);
     assert_eq!(p.dry_allowed_length, 6);
-    assert_eq!(p.dry_multiplier, 0.35);
+    assert_eq!(p.dry_multiplier, 0.0);
     assert_eq!(p.dry_base, 1.75);
     assert_eq!(p.dry_penalty_last_n, 1024);
     assert_eq!(p.presence_penalty, 0.0);
@@ -57,7 +61,7 @@ fn dry_penalizes_only_extension_of_six_or_more_nonbreaker_tokens() {
         assert_eq!(ids.get_ids().len(), 1, "{breaker}");
         assert!(sp.dry_breakers.contains(&ids.get_ids()[0]), "{breaker}");
     }
-    let cfg = DryConfig::from_params(&SamplingParams::default(), &sp);
+    let cfg = DryConfig::from_params(&SamplingParams { dry_multiplier: 0.35, ..Default::default() }, &sp);
     let mut scratch = Vec::new();
     let mut out = Vec::new();
     let suffix = [1000, 1001, 1002, 1003, 1004, 1005];
@@ -106,6 +110,7 @@ fn sparse_penalties_deduplicate_and_match_device_formula() {
     assert_eq!([logits[2], logits[3], logits[7]], [0.75, -8.75, 0.75]);
     let mut params = SamplingParams::default();
     params.presence_penalty = 0.5;
+    params.dry_multiplier = 0.35;
     let generated = [1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6];
     build_penalties(&params, &state, &generated, &generated, &cfg, &mut out);
     assert_eq!(out.iter().find(|p| p.id == 7).unwrap().add, 0.85);
@@ -233,7 +238,12 @@ fn tool_calls_and_streaming_are_chunk_invariant() {
 #[test]
 fn loop_extras_errors_and_alias_precedence() {
     let parsed = parse_extra_body(&json!({"num_loops":2,"extra_body":{"num_loops":6,"spec_mode":"mtp","halt_mode":"soft"}})).unwrap();
-    assert_eq!(parsed, ExtraBody { num_loops: Some(2), spec_mode: Some(SpecMode::Mtp), halt_mode: Some(HaltMode::Soft) });
+    assert_eq!(parsed, ExtraBody { num_loops: Some(2), spec_mode: Some(SpecMode::Mtp), halt_mode: Some(HaltMode::Soft), ..Default::default() });
+    let adaptive = parse_extra_body(&json!({"tau_p1":-1, "extra_body":{"halt_mode":"auto","tau_p1":3,"tau_p2":2.5}})).unwrap();
+    assert_eq!(adaptive.halt_mode, Some(HaltMode::Syndrome));
+    assert_eq!(adaptive.tau_p1, Some(-1.));
+    assert_eq!(adaptive.tau_p2, Some(2.5));
+    assert!(parse_extra_body(&json!({"extra_body":{"tau_p1":"large"}})).is_err());
     assert_eq!(parse_extra_body(&json!({"loop_cd_omega":0.25,"extra_body":{"loop_cd_omega":0.5}})).unwrap().loop_cd_omega, Some(0.25));
     assert!(parse_extra_body(&json!({"loop_cd_omega":"large"})).is_err());
     for invalid in [json!(0), json!(7), json!(-1), json!(1.5), json!("2"), json!(true)] {

@@ -326,6 +326,7 @@ fn hua35b_1m_vram_budget_under_23gib() {
             spec_snapshots: true,
             cuda_graphs: true,
             disable_loop: false,
+            ..EngineConfig::default()
         };
         let est = cfg.estimate_vram(&arch, Some(&lp), weights_bytes);
         // Exact Q8 idx_pool across 10 trunk layers: 10 * 65536 blocks * 4 pools * 132 B = 346,030,080 B (~0.322 GiB).

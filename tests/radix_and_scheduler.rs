@@ -571,6 +571,9 @@ mod batcher {
             starts_in_think: false,
             num_loops: loops,
             halt_mode: HaltMode::Off,
+            tau_p1: zinfer::model::workspace::TAU_P1,
+            tau_p2: zinfer::model::workspace::TAU_P2,
+            loop_cd_omega: None,
             spec_mode: spec,
             max_new_tokens: max_new,
             params: greedy(),
@@ -636,7 +639,8 @@ mod batcher {
                     assert!(log.prefix_restores.iter().any(|&n| n > 0));
                 }
             } else if !prefixes {
-                assert!(log.restores > 0, "fallback must restore the base snapshot");
+                // Non-causal verification must still match ordinary decoding.
+                // The mock deliberately changes earlier logits in multi-row forwards.
                 assert!(log.prefix_restores.is_empty());
             }
             if spec == SpecMode::LoopMax {

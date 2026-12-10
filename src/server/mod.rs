@@ -37,6 +37,8 @@ pub struct ServerConfig {
     pub max_loops: usize,
     pub default_halt: HaltMode,
     pub default_spec: SpecMode,
+    pub tau_p1: f32,
+    pub tau_p2: f32,
 }
 
 #[derive(Default)]
@@ -107,6 +109,9 @@ async fn health(State(st): State<Arc<AppState>>) -> Response {
         "default_loops": st.cfg.default_loops,
         "max_loops": st.cfg.max_loops,
         "default_halt_mode": st.cfg.default_halt.as_str(),
+        "loop_mode": st.batcher.info.get("loop_mode"),
+        "tau_p1": st.cfg.tau_p1,
+        "tau_p2": st.cfg.tau_p2,
         "default_spec_mode": st.cfg.default_spec.as_str(),
         "strict_tools_llguidance": st.registry.is_some(),
         "wsp_enabled": st.wsp.is_some(),
@@ -414,6 +419,8 @@ fn usage_json(res: &GenResult) -> Value {
 fn zinfer_metrics(res: &GenResult) -> Value {
     json!({
         "loops_executed": res.loops_executed,
+        "pass_counts": res.pass_counts,
+        "avg_passes": res.avg_passes(),
         "halt_mode": res.halt_mode,
         "spec_mode": res.spec_mode,
         "mean_accepted": r2(res.mean_accepted()),
@@ -536,6 +543,8 @@ async fn chat_inner(st: Arc<AppState>, body: Bytes) -> Response {
         starts_in_think: prep.starts_in_think,
         num_loops,
         halt_mode,
+        tau_p1: req.extra.tau_p1.unwrap_or(st.cfg.tau_p1),
+        tau_p2: req.extra.tau_p2.unwrap_or(st.cfg.tau_p2),
         loop_cd_omega: req.extra.loop_cd_omega,
         spec_mode,
         max_new_tokens: clamp_max_new_tokens(req.max_tokens, st.cfg.max_ctx, prompt_len),
@@ -688,31 +697,152 @@ fn record_usage(st: &AppState, res: &GenResult) {
     st.metrics.cached_tokens.fetch_add(res.cached_tokens as u64, Ordering::Relaxed);
 }
 
-/// Streaming detokenizer: emits text once it is valid UTF-8 (byte-fallback fragments of
-/// multi-byte characters are held back instead of being emitted as U+FFFD).
+/// Streaming detokenizer. Only an incomplete UTF-8 suffix may be withheld by
+/// ByteLevel; malformed bytes and literal U+FFFD are ordinary output.
 #[derive(Default)]
 pub struct IncrementalDecoder {
+    bytes: Vec<u8>,
     pending: Vec<u32>,
+    prefix: String,
+    prefix_index: usize,
+}
+
+fn byte_level_char(c: char) -> Option<u8> {
+    // The GPT-2 byte alphabet leaves printable Latin-1 unchanged and
+    // maps the 68 remaining bytes consecutively starting at U+0100.
+    match c as u32 {
+        n @ (0x21..=0x7e | 0xa1..=0xac | 0xae..=0xff) => Some(n as u8),
+        n @ 0x100..=0x120 => Some((n - 0x100) as u8),
+        n @ 0x121..=0x142 => Some((n - 0x121 + 0x7f) as u8),
+        0x143 => Some(0xad),
+        _ => None,
+    }
+}
+
+fn byte_fallback_token(token: &str) -> bool {
+    token.len() == 6 && token.starts_with("<0x") && token.ends_with('>')
+        && u8::from_str_radix(&token[3..5], 16).is_ok()
+}
+
+fn has_byte_fallback(decoder: &tokenizers::decoders::DecoderWrapper) -> bool {
+    use tokenizers::decoders::DecoderWrapper;
+    match decoder {
+        DecoderWrapper::ByteFallback(_) => true,
+        DecoderWrapper::Sequence(seq) => seq.get_decoders().iter().any(has_byte_fallback),
+        _ => false,
+    }
 }
 
 impl IncrementalDecoder {
     pub fn push(&mut self, tok: &tokenizers::Tokenizer, tid: u32) -> String {
-        self.pending.push(tid);
-        let text = tok.decode(&self.pending, false).unwrap_or_default();
-        if text.ends_with('\u{FFFD}') && self.pending.len() < 8 {
-            return String::new();
+        use tokenizers::decoders::DecoderWrapper;
+        match tok.get_decoder() {
+            Some(DecoderWrapper::ByteLevel(_)) => {
+                let Some(token) = tok.id_to_token(tid) else { return String::new() };
+                let start = self.bytes.len();
+                for c in token.chars() {
+                    if let Some(b) = byte_level_char(c) {
+                        self.bytes.push(b);
+                    } else {
+                        // ByteLevel treats a token containing any unmapped
+                        // character as literal UTF-8 in its entirety.
+                        self.bytes.truncate(start);
+                        self.bytes.extend_from_slice(token.as_bytes());
+                        break;
+                    }
+                }
+                let mut end = 0;
+                while end < self.bytes.len() {
+                    match std::str::from_utf8(&self.bytes[end..]) {
+                        Ok(_) => { end = self.bytes.len(); break; }
+                        Err(e) => {
+                            end += e.valid_up_to();
+                            if let Some(n) = e.error_len() { end += n; } else { break; }
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&self.bytes[..end]).into_owned();
+                self.bytes.drain(..end);
+                text
+            }
+            Some(DecoderWrapper::ByteFallback(_)) => {
+                let Some(token) = tok.id_to_token(tid) else { return String::new() };
+                // ByteFallback decodes a contiguous run atomically (an invalid
+                // run emits one replacement per byte), so wait for its boundary.
+                self.pending.push(tid);
+                if byte_fallback_token(&token) {
+                    String::new()
+                } else {
+                    self.finish(tok)
+                }
+            }
+            Some(decoder @ DecoderWrapper::Sequence(_))
+                if has_byte_fallback(decoder) && tok.id_to_token(tid).is_some_and(|t| byte_fallback_token(&t)) =>
+            {
+                // Keep the whole byte run together even in a composite
+                // decoder (e.g. ByteFallback + Fuse + Strip).
+                self.pending.push(tid);
+                String::new()
+            }
+            _ => tokenizers::tokenizer::step_decode_stream(
+                tok, tid, false, &mut self.pending, &mut self.prefix, &mut self.prefix_index,
+            ).ok().flatten().unwrap_or_default(),
         }
-        self.pending.clear();
-        text
     }
 
     pub fn finish(&mut self, tok: &tokenizers::Tokenizer) -> String {
-        if self.pending.is_empty() {
-            return String::new();
-        }
-        let text = tok.decode(&self.pending, false).unwrap_or_default();
+        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
+        self.bytes.clear();
+        let pending = tok.decode(&self.pending, false).unwrap_or_default();
+        text.push_str(pending.strip_prefix(&self.prefix).unwrap_or(&pending));
         self.pending.clear();
+        self.prefix.clear();
+        self.prefix_index = 0;
         text
+    }
+}
+
+#[cfg(test)]
+mod incremental_decoder_tests {
+    use super::IncrementalDecoder;
+    use tokenizers::{Tokenizer, decoders::{DecoderWrapper, byte_level::ByteLevel, byte_fallback::ByteFallback}, models::wordlevel::WordLevel};
+
+    fn tokenizer(tokens: &[&str], decoder: impl Into<DecoderWrapper>) -> Tokenizer {
+        let model = WordLevel::builder()
+            .vocab(tokens.iter().enumerate().map(|(i, t)| (t.to_string(), i as u32)).collect())
+            .build().unwrap();
+        let mut tok = Tokenizer::new(model);
+        tok.with_decoder(Some(decoder));
+        tok
+    }
+
+    #[test]
+    fn byte_level_flushes_only_incomplete_utf8() {
+        let tok = tokenizer(&["a", "ð", "Ł", "ĺ", "Ģ", "�", "Z", "ÿ", "Ġ"], ByteLevel::default());
+        let mut dec = IncrementalDecoder::default();
+        let ids = [0, 1, 2, 3, 4, 5, 7, 8, 6, 1, 2];
+        let chunks: Vec<_> = ids.iter().map(|&id| dec.push(&tok, id)).collect();
+        assert_eq!(&chunks[..5], &["a", "", "", "", "😀"]);
+        assert_eq!(&chunks[5..9], &["�", "�", " ", "Z"]);
+        let end = dec.finish(&tok);
+        assert_eq!(end, "�");
+        assert_eq!(chunks.concat() + &end, tok.decode(&ids, false).unwrap());
+    }
+
+    #[test]
+    fn byte_fallback_matches_invalid_byte_runs_and_stream_end() {
+        use tokenizers::decoders::{fuse::Fuse, sequence::Sequence};
+        for decoder in [
+            DecoderWrapper::from(ByteFallback::new()),
+            Sequence::new(vec![ByteFallback::new().into(), Fuse::new().into()]).into(),
+        ] {
+            let tok = tokenizer(&["<0xF0>", "<0x9F>", "<0x98>", "<0x80>", "<0x61>", "!", "�"], decoder);
+            for ids in [vec![0, 1, 2, 3, 5, 6], vec![4, 0, 1, 5, 6, 0], vec![4; 12], vec![5, 0, 1, 2, 3, 0, 5, 4]] {
+                let mut dec = IncrementalDecoder::default();
+                let chunks: String = ids.iter().map(|&id| dec.push(&tok, id)).collect();
+                assert_eq!(chunks + &dec.finish(&tok), tok.decode(&ids, false).unwrap());
+            }
+        }
     }
 }
 

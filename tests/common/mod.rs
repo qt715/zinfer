@@ -222,10 +222,19 @@ impl ModelRunner for MockRunner {
             }
             out.logit_row0.push(self.logits.len());
             out.token_row0.push(row);
+            let mut counts = [0;3];
+            counts[opts.num_loops.clamp(1,3)-1] = s.tokens.len();
+            out.pass_counts.push(counts);
             for (j, &t) in s.tokens.iter().enumerate() {
                 self.history[s.slot].push(t);
                 if s.all_logits || j + 1 == s.tokens.len() {
-                    let next = self.next(&self.history[s.slot]);
+                    let mut next = self.next(&self.history[s.slot]);
+                    // A sequence-aggregating target can depend on later rows
+                    // (e.g. CRAM). Non-causal speculative verification must
+                    // not sample an earlier row of this multi-token forward.
+                    if !self.prefix_supported && s.all_logits && j + 1 < s.tokens.len() {
+                        next = (next + 1) % VOCAB as u32;
+                    }
                     self.logits.push(self.one_hot(next));
                 }
                 self.last_rows.push(t);

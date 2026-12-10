@@ -136,7 +136,9 @@ impl EngineConfig {
             + slots.n_full * idx_tail_stride
             + slots.n_full * sealkv_stage_stride;
         let recurrent_and_ckpt_bytes = (bm + self.gpu_ckpts + if self.spec_snapshots { bm } else { 0 }) * slot_state_bytes
-            + if save_prefixes { bm * SPEC_DRAFT * prefix_stride } else { 0 };
+            + if save_prefixes { bm * SPEC_DRAFT * prefix_stride } else { 0 }
+            + bm * cache_undo_bytes(arch, self.kv_dtype, if self.spec_snapshots { slots.n_full } else { 0 }, false)
+            + bm * cache_undo_bytes(arch, self.kv_dtype, usize::from(slots.mtp_kv_layer().is_some()), true);
 
         let d = arch.hidden_size;
         let lo_cols = arch.hc_low_rank + arch.hc_count;
@@ -196,6 +198,11 @@ impl EngineConfig {
             + bm * max_blocks * 4
             + mtp_n_blocks * 4
             + 2 * (6 * tm + 2 * bm + 1 + rm) * 4;
+        let scratch_bytes = scratch_bytes + lp.filter(|l| l.mode == LoopMode::GatedWorkspace).map_or(0, |l| {
+            let (pre, shadow, stage) = workspace_cache_sizes(arch, self, l);
+            pre.max(1) + shadow + stage + bm*(ssm_stride+conv_stride)
+                + f32b(tm*hcd)*6 + f32b(tm)*3 + f32b(tm*128.min(hcd)) + bm*max_blocks*4
+        });
 
         VramEstimate {
             weights_bytes,
@@ -228,6 +235,8 @@ pub struct EngineConfig {
     pub cuda_graphs: bool,
     /// Ignore loop sidecars and run the plain stack (parity / ablation).
     pub disable_loop: bool,
+    pub tau_p1: f32,
+    pub tau_p2: f32,
 }
 
 impl Default for EngineConfig {
@@ -244,6 +253,8 @@ impl Default for EngineConfig {
             spec_snapshots: true,
             cuda_graphs: true,
             disable_loop: false,
+            tau_p1: super::workspace::TAU_P1,
+            tau_p2: super::workspace::TAU_P2,
         }
     }
 }
@@ -255,11 +266,63 @@ struct KvLayer {
 }
 
 #[derive(Clone, Copy)]
+enum UndoRegion { K, V, Index, Sink, Tail, IndexTail }
+
+struct UndoSpan {
+    pos: usize,
+    layer: usize,
+    region: UndoRegion,
+    offset: usize,
+    bytes: usize,
+    saved: usize,
+}
+
+/// Write-ahead journal for the at-most-four positions touched by speculation.
+/// Copies run on the inference stream, outside graph capture.
+#[derive(Default)]
+struct CacheUndo {
+    data: Option<DeviceBuffer>,
+    spans: Vec<UndoSpan>,
+    used: usize,
+    base: Option<usize>,
+    snapshot: bool,
+}
+
+fn cache_undo_bytes(a: &ArchConfig, dtype: KvDtype, layers: usize, mtp: bool) -> usize {
+    let window = SPEC_DRAFT + 1;
+    let ratio = a.indexer_compress_ratio;
+    let idx = unsafe { ffi::zf_idx_pool_row_bytes(a.indexer_head_dim as i32) };
+    let kv = a.num_kv_heads * unsafe {
+        ffi::zf_kv_k_block_bytes(dtype.code(), a.head_dim as i32) + ffi::zf_kv_v_block_bytes(dtype.code(), a.head_dim as i32)
+    };
+    let fp16 = a.kv_dim() * 2;
+    let cache = if dtype.is_sealkv() { kv + window * 2 * fp16 } else { window * kv / ZF_KV_BLOCK };
+    let staging = if mtp {
+        (ratio - 1) * a.indexer_head_dim * 4 + if dtype.is_sealkv() { 4 * ZF_KV_BLOCK * fp16 } else { 0 }
+    } else { 0 };
+    layers * (cache + window.div_ceil(ratio) * idx + staging)
+}
+
+impl CacheUndo {
+    fn new(bytes: usize) -> Result<Self> {
+        Ok(Self { data: Some(DeviceBuffer::alloc(bytes)?), ..Self::default() })
+    }
+
+    fn clear(&mut self) {
+        self.spans.clear();
+        self.used = 0;
+        self.base = None;
+        self.snapshot = false;
+    }
+}
+
+#[derive(Clone, Copy)]
 enum KvRoundMode {
     Commit,
     Preview,
     EarlyExitFirst,
     EarlyExitNext,
+    WorkspacePreview,
 }
 /// One per-slot recurrent region: `pool` holds `n_slots` consecutive `stride`-byte states.
 struct RecurrentRegion {
@@ -283,7 +346,65 @@ impl RecurrentRegion {
     }
 }
 
+/// Step-local cache workspace: pre-anchor recurrent state and touched
+/// blocks only. Each preview QSA table aliases the persistent prefix, with
+/// current step blocks remapped to a shadow suffix of that layer's allocation.
+struct WorkspaceRun {
+    operators: super::workspace::WorkspaceScratch,
     loop_cd_omega: f32,
+    anchor: DeviceBuffer,
+    p0: DeviceBuffer,
+    p1: DeviceBuffer,
+    syndrome0: DeviceBuffer,
+    syndrome1: DeviceBuffer,
+    host: PinnedBuffer<f32>,
+    pre: DeviceBuffer,
+    block_tables: DeviceBuffer,
+    slot_mapping: DeviceBuffer,
+    index_tail: RecurrentRegion,
+    sink: Option<RecurrentRegion>,
+    tail: Option<RecurrentRegion>,
+    conv: RecurrentRegion,
+    ssm: RecurrentRegion,
+}
+
+#[derive(Clone, Copy)]
+struct WorkspaceSpan {
+    scratch: *mut u8,
+    bytes: usize,
+    offset: usize,
+}
+
+fn workspace_cache_sizes(a: &ArchConfig, cfg: &EngineConfig, lp: &LoopConfig) -> (usize, usize, usize) {
+    let bm = cfg.max_seqs;
+    let gdn = bm * (a.linear_v_heads * a.linear_k_dim * a.linear_v_dim
+        + (a.conv_kernel - 1) * a.gdn_conv_dim()) * 4;
+    let blocks = cfg.max_tokens.div_ceil(ZF_KV_BLOCK) + 2 * bm;
+    let kv = a.num_kv_heads * unsafe {
+        ffi::zf_kv_k_block_bytes(cfg.kv_dtype.code(), a.head_dim as i32)
+        + ffi::zf_kv_v_block_bytes(cfg.kv_dtype.code(), a.head_dim as i32)
+    };
+    let idx = ZF_KV_BLOCK / a.indexer_compress_ratio * unsafe { ffi::zf_idx_pool_row_bytes(a.indexer_head_dim as i32) };
+    let stage = bm * ((a.indexer_compress_ratio - 1) * a.indexer_head_dim * 4
+        + if cfg.kv_dtype.is_sealkv() { 4 * ZF_KV_BLOCK * a.kv_dim() * 2 } else { 0 });
+    let qsa = blocks * (kv + idx) + stage;
+    let (mut pre, mut shadow) = (0, 0);
+    for layer in lp.core_start..lp.core_end {
+        if a.kind(layer) == LayerKind::Linear { pre += gdn; }
+        else { pre += qsa; shadow += blocks * (kv + idx); }
+    }
+    (pre, shadow, stage)
+}
+
+fn fixed_pass_counts(tokens: usize, loops: usize) -> [usize; 3] {
+    let mut counts = [0; 3];
+    counts[loops.clamp(1, 3)-1] = tokens;
+    counts
+}
+
+#[path = "workspace_run.rs"]
+mod workspace_run;
+
 /// Per-forward metadata, mirrored host (pinned) -> device in one copy.
 struct Meta {
     host: PinnedBuffer<i32>,
@@ -498,7 +619,10 @@ pub struct Engine {
     /// Length of each sequence in the latest prefix-causal verification, zero otherwise.
     prefix_lens: Vec<usize>,
     prefix_gdn_layers: usize,
+    trunk_undo: Vec<CacheUndo>,
+    mtp_undo: Vec<CacheUndo>,
     s: Scratch,
+    workspace: Option<WorkspaceRun>,
     meta: Meta,
     mtp_meta: Meta,
     attn_res_bias: Option<DeviceBuffer>,
@@ -524,13 +648,14 @@ impl Engine {
         let arch = bundle.arch().clone();
         let loop_cfg = if cfg.disable_loop { None } else { bundle.loop_cfg.clone() };
         ensure!(cfg.max_seqs > 0 && cfg.max_tokens > 0 && cfg.max_logit_rows > 0, "engine sizes must be > 0");
+        ensure!(cfg.tau_p1.is_finite() && cfg.tau_p2.is_finite(), "syndrome thresholds must be finite");
         ensure!(cfg.max_logit_rows <= cfg.max_tokens, "max_logit_rows must be <= max_tokens");
         ensure!(cfg.gpu_ckpts >= 1, "at least one GPU checkpoint slot is required");
         let slots = SlotMap::new(&arch, loop_cfg.as_ref());
         let stream = Stream::new()?;
         let blas = Cublas::new(&stream)?;
         let w = ModelWeights::load(bundle, &stream).context("uploading weights")?;
-        ensure!(w.loop_w.is_some() || loop_cfg.is_none(), "loop configuration without loop weights");
+        ensure!(w.loop_w.is_some() || w.workspace.is_some() || loop_cfg.is_none(), "loop configuration without loop weights");
 
         let ple = match (&arch.ple, bundle.ple_dir()) {
             (Some(geom), Some(dir)) => Some(PleGatherer::new(
@@ -561,12 +686,15 @@ impl Engine {
         let mut kv_bytes = 0;
         for li in 0..slots.n_kv_cache_layers() {
             let blocks = if Some(li) == slots.mtp_kv_layer() { mtp_n_blocks } else { n_blocks };
+            let shadow = loop_cfg.as_ref().is_some_and(|l| l.mode == LoopMode::GatedWorkspace
+                && (l.core_start..l.core_end).any(|layer| slots.kv_slot(layer) == Some(li)));
+            let capacity = blocks + if shadow { tm.div_ceil(ZF_KV_BLOCK)+2*bm } else { 0 };
             let kv_layer = KvLayer {
-                k: DeviceBuffer::zeroed(blocks * arch.num_kv_heads * k_blk_bytes, &stream)?,
-                v: DeviceBuffer::zeroed(blocks * arch.num_kv_heads * v_blk_bytes, &stream)?,
-                idx_pool: DeviceBuffer::zeroed(blocks * pools_per_block * idx_row_bytes, &stream)?,
+                k: DeviceBuffer::zeroed(capacity * arch.num_kv_heads * k_blk_bytes, &stream)?,
+                v: DeviceBuffer::zeroed(capacity * arch.num_kv_heads * v_blk_bytes, &stream)?,
+                idx_pool: DeviceBuffer::zeroed(capacity * pools_per_block * idx_row_bytes, &stream)?,
             };
-            kv_bytes += kv_layer.k.bytes() + kv_layer.v.bytes() + kv_layer.idx_pool.bytes();
+            kv_bytes += blocks * (arch.num_kv_heads*(k_blk_bytes+v_blk_bytes) + pools_per_block*idx_row_bytes);
             kv.push(kv_layer);
         }
         let mtp_tables_host: Vec<i32> = (0..mtp_n_blocks as i32).collect();
@@ -618,7 +746,27 @@ impl Engine {
             Vec::new()
         };
         let s = Self::alloc_scratch(&arch, loop_cfg.as_ref(), &cfg, &w)?;
+        let workspace = match (&w.workspace, &loop_cfg) {
+            (Some(w), Some(lp)) if lp.mode == LoopMode::GatedWorkspace => {
+                let (pre, _, _) = workspace_cache_sizes(&arch, &cfg, lp);
+                Some(WorkspaceRun {
+                    operators: w.scratch(tm, &arch)?,
                     loop_cd_omega: bundle.workspace.as_ref().unwrap().loop_cd_omega(),
+                    anchor: f32buf(tm*hcd)?, p0: f32buf(tm*hcd)?, p1: f32buf(tm*hcd)?,
+                    syndrome0: f32buf(tm)?, syndrome1: f32buf(tm)?,
+                    host: PinnedBuffer::new(tm)?,
+                    pre: DeviceBuffer::alloc(pre.max(1))?,
+                    block_tables: DeviceBuffer::alloc(bm*max_blocks*4)?,
+                    slot_mapping: f32buf(tm)?,
+                    index_tail: RecurrentRegion::new(bm,idx_tail_stride,false,&stream)?,
+                    sink: cfg.kv_dtype.is_sealkv().then(|| RecurrentRegion::new(bm,sealkv_stage_stride,false,&stream)).transpose()?,
+                    tail: cfg.kv_dtype.is_sealkv().then(|| RecurrentRegion::new(bm,sealkv_stage_stride,false,&stream)).transpose()?,
+                    conv: RecurrentRegion::new(bm, conv_stride, false, &stream)?,
+                    ssm: RecurrentRegion::new(bm, ssm_stride, false, &stream)?,
+                })
+            }
+            _ => None,
+        };
         let attn_res_bias = match (&w.loop_w, &loop_cfg) {
             (Some(lw), Some(lp)) if lp.mode == LoopMode::Block => {
                 let ar = lw.attn_res.as_ref().context("block loop mode without loop_attn_res weights")?;
@@ -634,6 +782,8 @@ impl Engine {
         let ple_rows = Vec::with_capacity(tm * ple.as_ref().map_or(0, |g| g.hasher.n_heads()));
         let meta = Meta::new(tm, bm, rm)?;
         let mtp_meta = Meta::new(tm, bm, rm)?;
+        let trunk_undo = (0..bm).map(|_| CacheUndo::new(cache_undo_bytes(&arch, cfg.kv_dtype, if cfg.spec_snapshots { slots.n_full } else { 0 }, false))).collect::<Result<Vec<_>>>()?;
+        let mtp_undo = (0..bm).map(|_| CacheUndo::new(cache_undo_bytes(&arch, cfg.kv_dtype, usize::from(slots.mtp_kv_layer().is_some()), true))).collect::<Result<Vec<_>>>()?;
         stream.synchronize()?;
         Ok(Self {
             arch,
@@ -668,7 +818,10 @@ impl Engine {
             snapshots,
             prefix_lens: vec![0; bm],
             prefix_gdn_layers: 0,
+            trunk_undo,
+            mtp_undo,
             s,
+            workspace,
             meta,
             mtp_meta,
             attn_res_bias,
@@ -1038,7 +1191,7 @@ impl Engine {
         Ok(())
     }
 
-    fn gdn_block(&self, gw: &super::weights::GdnWeights, cache_layer: usize, f: &Fwd) -> Result<()> {
+    fn gdn_block(&self, gw: &super::weights::GdnWeights, cache_layer: usize, f: &Fwd, preview: bool) -> Result<()> {
         let a = &self.arch;
         let s = &self.s;
         let st = self.stream.raw();
@@ -1048,7 +1201,7 @@ impl Engine {
         let (hk, hv, dk, dv) = (a.linear_k_heads as i32, a.linear_v_heads as i32, a.linear_k_dim as i32, a.linear_v_dim as i32);
         self.linear(s.mixed.as_ptr(), d, &gw.in_qkvz, s.gin.as_ptr(), nqz, t)?;
         self.linear(s.mixed.as_ptr(), d, &gw.in_ba, s.ba.as_ptr(), 2 * a.linear_v_heads, t)?;
-        let state = &self.gdn_conv[cache_layer];
+        let state = if preview { &self.workspace.as_ref().unwrap().conv } else { &self.gdn_conv[cache_layer] };
         if f.save_spec_prefixes {
             k!(zf_conv_save_prefixes(
                 s.gin.as_ptr(), nqz as i32, state.pool.as_ptr(), f.slot_ids, f.cu,
@@ -1084,7 +1237,8 @@ impl Engine {
             s.beta.as_ptr(),
             st
         ));
-        let ssm = self.gdn_ssm[cache_layer].pool.as_ptr::<f32>();
+        let ssm_region = if preview { &self.workspace.as_ref().unwrap().ssm } else { &self.gdn_ssm[cache_layer] };
+        let ssm = ssm_region.pool.as_ptr::<f32>();
         if f.max_len >= 64 && dk == 128 && dv == 128 {
             k!(zf_gdn_chunk_prefill(
                 s.conv_out.as_ptr(),
@@ -1115,7 +1269,7 @@ impl Engine {
                 dk,
                 dv,
                 s.core.as_ptr(),
-                self.gdn_ssm[cache_layer].prefix_ptr(f.save_spec_prefixes),
+                ssm_region.prefix_ptr(f.save_spec_prefixes),
                 SPEC_DRAFT as i32,
                 st
             ));
@@ -1137,7 +1291,10 @@ impl Engine {
         let ild = a.indexer_qk_dim();
         let cache = &self.kv[kv_layer];
         let is_mtp = Some(kv_layer) == self.slots.mtp_kv_layer();
-        let block_tables = if is_mtp { self.mtp_block_tables.as_ptr() } else { self.block_tables.as_ptr() };
+        let workspace = matches!(round_mode, KvRoundMode::WorkspacePreview).then(|| self.workspace.as_ref().unwrap());
+        let round_mode = if workspace.is_some() { KvRoundMode::Commit } else { round_mode };
+        let block_tables = if let Some(ws) = workspace { ws.block_tables.as_ptr() }
+            else if is_mtp { self.mtp_block_tables.as_ptr() } else { self.block_tables.as_ptr() };
         let max_blocks = if is_mtp { self.mtp_window_blocks } else { self.max_blocks };
         let window_blocks = if is_mtp { self.mtp_window_blocks } else { 0 };
         let save_prefixes = !is_mtp && f.save_spec_prefixes;
@@ -1178,19 +1335,22 @@ impl Engine {
             st
         ));
         let (sealkv_sink_attn, sealkv_tail_attn): (*const c_void, *const c_void) = if self.cfg.kv_dtype.is_sealkv() {
-            let sink = &self.sealkv_sink[kv_layer];
-            let tail = &self.sealkv_tail[kv_layer];
+            let sink = workspace.map_or(&self.sealkv_sink[kv_layer], |ws| ws.sink.as_ref().unwrap());
+            let tail = workspace.map_or(&self.sealkv_tail[kv_layer], |ws| ws.tail.as_ref().unwrap());
             if matches!(round_mode, KvRoundMode::EarlyExitFirst) {
                 unsafe {
                     self.stream.d2d(s.sealkv_sink_tmp.ptr(), sink.pool.ptr(), sink.pool.bytes())?;
                     self.stream.d2d(s.sealkv_tail_tmp.ptr(), tail.pool.ptr(), tail.pool.bytes())?;
                 }
             }
+            if f.max_len > 1 && matches!(round_mode, KvRoundMode::Commit) {
+                unsafe { self.stream.d2d(s.sealkv_tail_tmp.ptr(), tail.pool.ptr(), tail.pool.bytes())? };
+            }
             let (sink_r, sink_w, tail_r, tail_w, tail_pref) = match round_mode {
                 KvRoundMode::Commit => (
                     sink.pool.ptr() as *const c_void,
                     sink.pool.ptr(),
-                    tail.pool.ptr() as *const c_void,
+                    if f.max_len > 1 { s.sealkv_tail_tmp.ptr() } else { tail.pool.ptr() } as *const c_void,
                     tail.pool.ptr(),
                     tail.prefix_ptr(save_prefixes).cast::<c_void>(),
                 ),
@@ -1208,6 +1368,7 @@ impl Engine {
                     tail.pool.ptr(),
                     ptr::null_mut(),
                 ),
+                KvRoundMode::WorkspacePreview => unreachable!(),
             };
             k!(zf_kv_append_sealkv(
                 s.kvb.as_ptr(),
@@ -1237,14 +1398,14 @@ impl Engine {
                 SPEC_DRAFT as i32,
                 st
             ));
-            (sink_w as *const c_void, tail_w as *const c_void)
+            (sink_w as *const c_void, if f.max_len > 1 { tail_r } else { tail_w as *const c_void })
         } else {
             k!(zf_kv_append(
                 s.kvb.as_ptr(),
                 kvld as i32,
                 s.kvb.at::<f32>(a.kv_dim()),
                 kvld as i32,
-                f.slot_mapping,
+                workspace.map_or(f.slot_mapping, |ws| ws.slot_mapping.as_ptr()),
                 t as i32,
                 hkv as i32,
                 hd as i32,
@@ -1271,7 +1432,7 @@ impl Engine {
             theta,
             st
         ));
-        let idx_tail = &self.idx_tail[kv_layer];
+        let idx_tail = workspace.map_or(&self.idx_tail[kv_layer], |ws| &ws.index_tail);
         if matches!(round_mode, KvRoundMode::EarlyExitFirst) {
             unsafe { self.stream.d2d(s.idx_tail_tmp.ptr(), idx_tail.pool.ptr(), idx_tail.pool.bytes())? };
         }
@@ -1289,6 +1450,7 @@ impl Engine {
                 ptr::null_mut(),
                 1,
             ),
+            KvRoundMode::WorkspacePreview => unreachable!(),
         };
         k!(zf_qsa_index_append(
             s.idx.at::<f32>(n_idx * idim),
@@ -1377,6 +1539,9 @@ impl Engine {
             1.0 / (hd as f32).sqrt(),
             sealkv_sink_attn,
             sealkv_tail_attn,
+            s.kvb.as_ptr(),
+            s.kvb.at::<f32>(a.kv_dim()),
+            kvld as i32,
             s.attn.as_ptr(),
             a.attn_out_dim() as i32,
             st
@@ -1446,7 +1611,7 @@ impl Engine {
     ) -> Result<()> {
         self.hc_pre(res, &lw.attn_hc, f.t)?;
         match &lw.mixer {
-            Mixer::Gdn(gw) => self.gdn_block(gw, gdn_cache.context("GDN layer without a recurrent cache slot")?, f)?,
+            Mixer::Gdn(gw) => self.gdn_block(gw, gdn_cache.context("GDN layer without a recurrent cache slot")?, f, matches!(kv_round_mode, KvRoundMode::WorkspacePreview))?,
             Mixer::Attn(aw) => self.attn_block(aw, kv_layer.context("attention layer without a KV slot")?, f, kv_round_mode)?,
         }
         self.hc_post(res, &lw.attn_hc, gates.0, f.t)?;
@@ -1683,7 +1848,7 @@ impl Engine {
         let steps = &self.schedules[num_loops - 1];
         let r = lp.map_or(1, |l| num_loops.clamp(1, l.max_loops));
         let lw = self.w.loop_w.as_ref();
-        let halting = halt != HaltMode::Off && lp.is_some_and(|l| l.mode == LoopMode::UpLoop) && r > 1;
+        let halting = matches!(halt, HaltMode::Soft | HaltMode::EarlyExit) && lp.is_some_and(|l| l.mode == LoopMode::UpLoop) && r > 1;
         let mut skip_layer: Option<usize> = None;
         let mut pass_hist = 0usize;
 
@@ -1821,7 +1986,8 @@ impl Engine {
     fn exact_spec_prefixes(&self, num_loops: usize, halt: HaltMode) -> bool {
         self.cfg.spec_snapshots
             && !self.schedules[num_loops - 1].iter().any(|s| s.cram_after)
-            && !(num_loops > 1 && halt != HaltMode::Off
+            && !(num_loops > 1 && self.workspace.is_some())
+            && !(num_loops > 1 && matches!(halt, HaltMode::Soft | HaltMode::EarlyExit)
                 && self.loop_cfg.as_ref().is_some_and(|l| l.mode == LoopMode::UpLoop))
     }
 
@@ -1834,10 +2000,22 @@ impl Engine {
         let num_loops = opts.num_loops.clamp(1, max_loops);
         f.save_spec_prefixes = f.max_len > 1 && f.max_len <= SPEC_DRAFT + 1
             && f.rows == f.t && self.exact_spec_prefixes(num_loops, opts.halt_mode);
+        for seq in seqs {
+            let slot = seq.slot;
+            if !self.trunk_undo[slot].snapshot {
+                self.trunk_undo[slot].clear();
+            }
+            if f.save_spec_prefixes || self.trunk_undo[slot].snapshot {
+                self.capture_cache_undo(slot, seq.start_pos, seq.tokens.len(), false)?;
+            }
+        }
         // Decode, LoopMax and short speculative verification have bounded graph shapes.
         // Long prefill stays eager rather than retaining a graph for every prompt length.
-        let graphable = self.cfg.cuda_graphs && f.max_len <= 4 && f.t == f.b * f.max_len && opts.halt_mode != HaltMode::EarlyExit;
-        if graphable {
+        let workspace = self.workspace.is_some() && num_loops > 1;
+        let graphable = !workspace && self.cfg.cuda_graphs && f.max_len <= 4 && f.t == f.b * f.max_len && opts.halt_mode != HaltMode::EarlyExit;
+        let pass_counts = if workspace {
+            self.launch_workspace(&f, seqs, num_loops, opts)?
+        } else if graphable {
             let key = GraphKey {
                 b: f.b, t: f.t, rows: f.rows, num_loops, halt_soft: opts.halt_mode == HaltMode::Soft,
                 use_select: f.use_select, save_spec_prefixes: f.save_spec_prefixes,
@@ -1847,9 +2025,11 @@ impl Engine {
                 self.graphs.insert(key, g);
             }
             self.graphs[&key].launch(&self.stream)?;
+            seqs.iter().map(|s| fixed_pass_counts(s.tokens.len(), num_loops)).collect()
         } else {
             self.launch_trunk(&f, num_loops, opts.halt_mode)?;
-        }
+            seqs.iter().map(|s| fixed_pass_counts(s.tokens.len(), num_loops)).collect()
+        };
         if f.save_spec_prefixes {
             // UpLoop round caches are indexed contiguously by active round. Inactive rounds
             // were not written by this forward and must remain untouched.
@@ -1860,7 +2040,7 @@ impl Engine {
         }
         self.n_logit_rows = f.rows;
         self.last_main_t = f.t;
-        let mut out = ForwardOut { logit_row0: Vec::with_capacity(seqs.len()), token_row0: Vec::with_capacity(seqs.len()) };
+        let mut out = ForwardOut { logit_row0: Vec::with_capacity(seqs.len()), token_row0: Vec::with_capacity(seqs.len()), pass_counts };
         let (mut r, mut t) = (0, 0);
         for s in seqs {
             out.logit_row0.push(r);
@@ -1877,6 +2057,7 @@ impl Engine {
         ensure!(self.w.mtp.is_some(), "bundle has no MTP head");
         for s in seqs {
             ensure!(s.token_row0 + s.next_tokens.len() <= self.last_main_t, "MTP rows exceed the last main forward");
+            self.rollback_cache_undo(s.slot, 0, true)?;
         }
         let f = self.fill_meta(true, seqs.iter().map(|s| (s.slot, s.next_tokens, s.start_pos, false, Some(s.token_row0))))?;
         self.mtp_forward(&f, true)?;
@@ -1902,6 +2083,9 @@ impl Engine {
         }));
         self.mtp_rows_out = rows;
         let f = result?;
+        for (&slot, &pos) in slots.iter().zip(positions) {
+            self.capture_cache_undo(slot, pos, 1, true)?;
+        }
         self.mtp_forward(&f, false)?;
         self.mtp_rows_out.clear();
         self.mtp_rows_out.extend(0..slots.len());
@@ -2144,6 +2328,104 @@ impl Engine {
     // Recurrent state movement (checkpoints, snapshots)
     // ------------------------------------------------------------------------------------
 
+    fn undo_region(&self, layer: usize, region: UndoRegion) -> &DeviceBuffer {
+        match region {
+            UndoRegion::K => &self.kv[layer].k,
+            UndoRegion::V => &self.kv[layer].v,
+            UndoRegion::Index => &self.kv[layer].idx_pool,
+            UndoRegion::Sink => &self.sealkv_sink[layer].pool,
+            UndoRegion::Tail => &self.sealkv_tail[layer].pool,
+            UndoRegion::IndexTail => &self.idx_tail[layer].pool,
+        }
+    }
+
+    fn capture_cache_undo(&mut self, slot: usize, start: usize, count: usize, mtp: bool) -> Result<()> {
+        let mut undo = std::mem::take(if mtp { &mut self.mtp_undo[slot] } else { &mut self.trunk_undo[slot] });
+        let result = (|| {
+            let first = undo.base.is_none();
+            let base = *undo.base.get_or_insert(start);
+            ensure!(start >= base && start + count <= base + SPEC_DRAFT + 1, "speculative cache journal exceeded its window");
+            let a = &self.arch;
+            let ratio = a.indexer_compress_ratio;
+            let idx = unsafe { ffi::zf_idx_pool_row_bytes(a.indexer_head_dim as i32) };
+            let kb = a.num_kv_heads * unsafe { ffi::zf_kv_k_block_bytes(self.cfg.kv_dtype.code(), a.head_dim as i32) };
+            let vb = a.num_kv_heads * unsafe { ffi::zf_kv_v_block_bytes(self.cfg.kv_dtype.code(), a.head_dim as i32) };
+            let seal = self.cfg.kv_dtype.is_sealkv();
+            let fp16 = a.kv_dim() * 2;
+            let layers = if mtp {
+                let l = self.slots.mtp_kv_layer().expect("MTP layer");
+                l..l + 1
+            } else {
+                0..self.slots.n_full
+            };
+            let mut save = |pos, layer, region, offset, bytes| -> Result<()> {
+                let data = undo.data.as_ref().unwrap();
+                ensure!(undo.used + bytes <= data.bytes(), "speculative cache journal overflow");
+                let src = self.undo_region(layer, region);
+                unsafe { self.stream.d2d(data.at::<u8>(undo.used).cast(), src.at::<u8>(offset).cast(), bytes)? };
+                undo.spans.push(UndoSpan { pos, layer, region, offset, bytes, saved: undo.used });
+                undo.used += bytes;
+                Ok(())
+            };
+            for layer in layers {
+                // MTP drafts use their own staging, which must be restored to
+                // the last main-derived residual before extending again.
+                if mtp && first {
+                    let stride = self.idx_tail[layer].stride;
+                    save(0, layer, UndoRegion::IndexTail, slot * stride, stride)?;
+                    if seal {
+                        let stride = self.sealkv_tail[layer].stride;
+                        save(0, layer, UndoRegion::Sink, slot * stride, stride)?;
+                        save(0, layer, UndoRegion::Tail, slot * stride, stride)?;
+                    }
+                }
+                for pos in start..start + count {
+                    let logical = pos / ZF_KV_BLOCK;
+                    let row = pos % ZF_KV_BLOCK;
+                    let phys = if mtp {
+                        slot * self.mtp_window_blocks + logical % self.mtp_window_blocks
+                    } else {
+                        self.block_tables_host[slot * self.max_blocks + logical] as usize
+                    };
+                    if seal {
+                        if logical == 0 && !mtp {
+                            let stride = self.sealkv_sink[layer].stride;
+                            for plane in 0..2 {
+                                save(pos, layer, UndoRegion::Sink, slot * stride + (plane * ZF_KV_BLOCK + row) * fp16, fp16)?;
+                            }
+                        } else if logical != 0 && row == ZF_KV_BLOCK - 1 {
+                            save(pos, layer, UndoRegion::K, phys * kb, kb)?;
+                            save(pos, layer, UndoRegion::V, phys * vb, vb)?;
+                        }
+                    } else {
+                        let kr = kb / ZF_KV_BLOCK;
+                        let vr = vb / ZF_KV_BLOCK;
+                        save(pos, layer, UndoRegion::K, phys * kb + row * kr, kr)?;
+                        save(pos, layer, UndoRegion::V, phys * vb + row * vr, vr)?;
+                    }
+                    if row % ratio == ratio - 1 {
+                        save(pos, layer, UndoRegion::Index, (phys * (ZF_KV_BLOCK / ratio) + row / ratio) * idx, idx)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if mtp { self.mtp_undo[slot] = undo; } else { self.trunk_undo[slot] = undo; }
+        result
+    }
+
+    fn rollback_cache_undo(&mut self, slot: usize, keep: usize, mtp: bool) -> Result<()> {
+        let undo = if mtp { &self.mtp_undo[slot] } else { &self.trunk_undo[slot] };
+        let end = if keep == 0 { 0 } else { undo.base.context("missing speculative cache journal")? + keep };
+        for span in undo.spans.iter().rev().filter(|s| s.pos >= end) {
+            let dst = self.undo_region(span.layer, span.region);
+            let src = undo.data.as_ref().unwrap();
+            unsafe { self.stream.d2d(dst.at::<u8>(span.offset).cast(), src.at::<u8>(span.saved).cast(), span.bytes)? };
+        }
+        if mtp { self.mtp_undo[slot].clear(); } else { self.trunk_undo[slot].clear(); }
+        Ok(())
+    }
+
     fn regions(&self) -> impl Iterator<Item = &RecurrentRegion> {
         self.gdn_ssm
             .iter()
@@ -2202,16 +2484,19 @@ impl Engine {
     }
 
     pub fn snapshot_slot(&mut self, slot: usize) -> Result<()> {
+        self.trunk_undo[slot].clear();
+        self.trunk_undo[slot].snapshot = true;
         self.snapshot_transfer(slot, false)
     }
 
     pub fn restore_slot(&mut self, slot: usize) -> Result<()> {
         self.prefix_lens[slot] = 0;
+        self.rollback_cache_undo(slot, 0, false)?;
         self.snapshot_transfer(slot, true)
     }
 
-    /// Restore the state after `last` plus `accepted_len` drafts. Residuals and KV rows
-    /// for that prefix already exist, so neither needs modification.
+    /// Restore the state after `last` plus `accepted_len` drafts, including
+    /// persistent cache writes made by rejected verification rows.
     pub fn restore_prefix(&mut self, slot: usize, accepted_len: usize) -> Result<()> {
         ensure!(accepted_len < SPEC_DRAFT && self.prefix_lens[slot] > accepted_len + 1, "missing proper verification prefix");
         let n = self.prefix_gdn_layers;
@@ -2245,6 +2530,7 @@ impl Engine {
         } else {
             launch(self)?;
         }
+        self.rollback_cache_undo(slot, accepted_len + 1, false)?;
         self.prefix_lens[slot] = 0;
         Ok(())
     }
@@ -2278,9 +2564,14 @@ impl Engine {
             "vocab": self.arch.vocab_size,
             "layers": self.arch.num_layers(),
             "max_loops": self.loop_cfg.as_ref().map_or(1, |l| l.max_loops),
-            "loop_mode": self.loop_cfg.as_ref().map(|l| match l.mode { LoopMode::UpLoop => "uploop", LoopMode::Block => "block" }),
+            "loop_mode": self.loop_cfg.as_ref().map(|l| match l.mode { LoopMode::UpLoop => "uploop", LoopMode::Block => "block", LoopMode::GatedWorkspace => "gated_workspace" }),
+            "tau_p1": self.cfg.tau_p1,
+            "tau_p2": self.cfg.tau_p2,
             "gdn_cache_layers": self.slots.n_gdn_cache_layers(),
             "kv_cache_layers": self.slots.n_kv_cache_layers(),
+            "trunk_cache_layers": self.slots.n_gdn_cache_layers() + self.slots.n_full,
+            "extra_gdn_slots": self.slots.n_extra_gdn_slots(),
+            "cache_policy": self.workspace.as_ref().map(|_| "commit_p1"),
             "kv_dtype": self.cfg.kv_dtype.as_str(),
             "kv_blocks": self.n_blocks,
             "mtp_kv_window": self.mtp_window,
@@ -2389,10 +2680,14 @@ impl CkptBackend for Engine {
     }
     fn restore_from_gpu(&mut self, gpu_slot: usize, seq_slot: usize) -> Result<()> {
         self.prefix_lens[seq_slot] = 0;
+        self.trunk_undo[seq_slot].clear();
+        self.mtp_undo[seq_slot].clear();
         self.dev_to_slot(self.ckpt_gpu[gpu_slot].as_ptr(), seq_slot)
     }
     fn restore_from_cpu(&mut self, cpu_slot: usize, seq_slot: usize) -> Result<()> {
         self.prefix_lens[seq_slot] = 0;
+        self.trunk_undo[seq_slot].clear();
+        self.mtp_undo[seq_slot].clear();
         self.host_to_slot(self.ckpt_cpu[cpu_slot].as_ptr(), seq_slot)
     }
     fn promote_from_seq(&mut self, seq_slot: usize, gpu_slot: usize) -> Result<()> {
@@ -2423,6 +2718,8 @@ impl PoolBackend for Engine {
 
     fn zero_recurrent(&mut self, slot: usize) -> Result<()> {
         self.prefix_lens[slot] = 0;
+        self.trunk_undo[slot].clear();
+        self.mtp_undo[slot].clear();
         for r in self.regions() {
             unsafe { self.stream.memset(r.pool.as_ptr::<u8>().add(slot * r.stride).cast::<c_void>(), 0, r.stride)? };
         }
@@ -2467,9 +2764,12 @@ impl ModelRunner for Engine {
     fn can_snapshot(&self) -> bool {
         !self.snapshots.is_empty()
     }
+    fn cacheable_prefix(&self, opts: &StepOptions) -> bool {
         // commit_p1 protects the core only. Coda KV/GDN depends on the
         // selected core exit (and latent contrast); previews can also depend
         // on prefill chunk boundaries. Radix reuse is not proven causal here.
+        self.workspace.is_none() || opts.num_loops <= 1
+    }
     fn forward(&mut self, seqs: &[StepSeq<'_>], opts: &StepOptions) -> Result<ForwardOut> {
         self.forward_seqs(seqs, opts)
     }
@@ -2508,14 +2808,21 @@ impl ModelRunner for Engine {
     fn mtp_step(&mut self, slots: &[usize], tokens: &[u32], positions: &[usize]) -> Result<()> {
         self.mtp_step_seqs(slots, tokens, positions)
     }
+    fn finish_mtp_drafts(&mut self, slot: usize) -> Result<()> {
+        self.rollback_cache_undo(slot, 0, true)
+    }
     fn snapshot(&mut self, slot: usize) -> Result<()> {
         self.snapshot_slot(slot)
     }
     fn restore(&mut self, slot: usize) -> Result<()> {
         self.restore_slot(slot)
     }
+    fn commit_spec(&mut self, slot: usize) {
+        self.trunk_undo[slot].clear();
+        self.prefix_lens[slot] = 0;
+    }
     fn can_restore_prefix(&self, opts: &StepOptions) -> bool {
-        let num_loops = opts.num_loops.clamp(1, self.slots.max_loops);
+        let num_loops = opts.num_loops.clamp(1, self.loop_cfg.as_ref().map_or(1, |l| l.max_loops));
         self.exact_spec_prefixes(num_loops, opts.halt_mode)
     }
     fn restore_prefix(&mut self, slot: usize, accepted_len: usize) -> Result<()> {
@@ -2526,5 +2833,184 @@ impl ModelRunner for Engine {
     }
     fn info(&self) -> Value {
         self.info_json()
+    }
+}
+
+#[cfg(test)]
+mod cache_transaction_tests {
+    use super::*;
+    use crate::cuda::runtime::select_device;
+    use crate::model::{arch::QuantRecipe, bundle::synthetic};
+
+    fn contents(buf: &DeviceBuffer) -> Vec<u8> {
+        let mut out = vec![0; buf.bytes()];
+        buf.copy_to_host_sync(0, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn sealkv_rejected_seal_restores_persistent_bytes() {
+        select_device(0, None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        synthetic::write_bundle(dir.path(), &synthetic::tiny_arch(), None, QuantRecipe::W4G128, 7).unwrap();
+        let bundle = Bundle::open(dir.path()).unwrap();
+        let mut e = Engine::load(&bundle, EngineConfig {
+            max_seqs: 1, max_seq_len: 64, max_tokens: 64, max_logit_rows: 64,
+            kv_pool_tokens: 64, kv_dtype: KvDtype::SealKv3, gpu_ckpts: 1, cpu_ckpts: 0,
+            spec_snapshots: true, cuda_graphs: true, disable_loop: true,
+            ..EngineConfig::default()
+        }).unwrap();
+        e.set_block_table(0, 0, &[7, 2, 9, 1]).unwrap();
+        e.zero_recurrent(0).unwrap();
+        let toks: Vec<u32> = (0..34).map(|i| (i * 37 + 5) % 500).collect();
+        let opts = StepOptions { num_loops: 1, halt_mode: HaltMode::Off, ..Default::default() };
+        let out = e.forward_seqs(&[StepSeq { slot: 0, tokens: &toks[..29], start_pos: 0, prev: &[], all_logits: false }], &opts).unwrap();
+        // A speculative MTP draft also seals block 1, but it must not
+        // destroy the staging or pooled keys of the main-derived MTP prefix.
+        let mtp = e.slots.mtp_kv_layer().unwrap();
+        e.mtp_extend_seqs(&[MtpSeq { slot: 0, token_row0: out.token_row0[0], next_tokens: &toks[1..30], start_pos: 1 }]).unwrap();
+        let capture = |e: &Engine, layer| {
+            e.stream.synchronize().unwrap();
+            [UndoRegion::K, UndoRegion::V, UndoRegion::Index, UndoRegion::Sink, UndoRegion::Tail, UndoRegion::IndexTail]
+                .map(|r| contents(e.undo_region(layer, r)))
+        };
+        let before_mtp = capture(&e, mtp);
+        e.mtp_step_seqs(&[0], &[toks[30]], &[30]).unwrap();
+        e.mtp_step_seqs(&[0], &[toks[31]], &[31]).unwrap();
+        assert_ne!(capture(&e, mtp)[0], before_mtp[0]);
+        e.finish_mtp_drafts(0).unwrap();
+        assert_eq!(capture(&e, mtp), before_mtp);
+
+        let before = capture(&e, 0);
+        let verify = [StepSeq { slot: 0, tokens: &toks[29..33], start_pos: 29, prev: &toks[..29], all_logits: true }];
+        e.forward_seqs(&verify, &opts).unwrap();
+        let sealed = capture(&e, 0);
+        assert_ne!(sealed[0], before[0]);
+        assert_ne!(sealed[1], before[1]);
+        assert_ne!(sealed[2], before[2]);
+        e.restore_prefix(0, 0).unwrap();
+        // Only position 29 survives; neither the block seal nor the index
+        // pool closing at rejected position 31 may remain in persistent KV.
+        let restored = capture(&e, 0);
+        assert_eq!(&restored[..3], &before[..3]);
+        e.forward_seqs(&[StepSeq { slot: 0, tokens: &toks[30..33], start_pos: 30, prev: &toks[..30], all_logits: true }], &opts).unwrap();
+        let resealed = capture(&e, 0);
+        e.restore_prefix(0, 1).unwrap(); // accepted position 31 owns the seal
+        assert_eq!(&capture(&e, 0)[..3], &resealed[..3]);
+    }
+
+    #[test]
+    fn workspace_commit_p1_core_caches_are_byte_identical() {
+        select_device(0, None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let arch = synthetic::tiny_arch();
+        synthetic::write_bundle(dir.path(), &arch, None, QuantRecipe::W4G128, 9).unwrap();
+        synthetic::write_workspace_sidecar(dir.path(), &arch, 2..6, 11).unwrap();
+        let bundle = Bundle::open(dir.path()).unwrap();
+        let opts1 = StepOptions::default();
+        let opts3 = StepOptions { num_loops: 3, halt_mode: HaltMode::Syndrome, tau_p1: -1., tau_p2: -1., ..Default::default() };
+        let tokens: Vec<u32> = (0..38).map(|i| (i*37+5)%500).collect();
+        for dtype in [KvDtype::SealKv3, KvDtype::F16] {
+            let cfg = EngineConfig { max_seqs: 1, max_seq_len: 64, max_tokens: 64, max_logit_rows: 64,
+                kv_pool_tokens: 64, kv_dtype: dtype, gpu_ckpts: 1, cpu_ckpts: 0,
+                spec_snapshots: true, cuda_graphs: false, ..Default::default() };
+            let mut base = Engine::load(&bundle, cfg.clone()).unwrap();
+            let mut looped = Engine::load(&bundle, cfg.clone()).unwrap();
+            let mut contrasted = Engine::load(&bundle, cfg).unwrap();
+            assert_eq!(looped.slots.n_gdn_cache_layers(), looped.slots.n_linear);
+            assert_eq!(looped.slots.n_extra_gdn_slots(), 0);
+            assert_eq!(looped.slots.n_kv_cache_layers(), looped.slots.n_full+1);
+            for e in [&mut base, &mut looped, &mut contrasted] {
+                e.set_block_table(0, 0, &[7,2,9,1]).unwrap();
+                e.zero_recurrent(0).unwrap();
+            }
+            let capture_core = |e: &Engine| {
+                e.stream.synchronize().unwrap();
+                let mut bytes = Vec::new();
+                for layer in 2..6 {
+                    if let Some(r) = e.slots.gdn_slot(layer,0) {
+                        for b in [&e.gdn_ssm[r].pool,&e.gdn_conv[r].pool] { bytes.extend(contents(b)); }
+                    } else {
+                        let k = e.slots.kv_slot(layer).unwrap();
+                        let mut regs = vec![UndoRegion::K,UndoRegion::V,UndoRegion::Index,UndoRegion::IndexTail];
+                        if dtype.is_sealkv() { regs.extend([UndoRegion::Sink,UndoRegion::Tail]); }
+                        for reg in regs {
+                            let b = e.undo_region(k,reg);
+                            let mut data = contents(b);
+                            if matches!(reg, UndoRegion::K | UndoRegion::V | UndoRegion::Index) {
+                                let capacity = e.n_blocks + e.cfg.max_tokens.div_ceil(ZF_KV_BLOCK) + 2*e.cfg.max_seqs;
+                                data.truncate(data.len()/capacity*e.n_blocks);
+                            }
+                            bytes.extend(data);
+                        }
+                    }
+                }
+                bytes
+            };
+            // Multi-token prefill, single-token decode, and a step sealing the
+            // previously open non-sink block (with a partial indexer pool).
+            for (start,end) in [(0,29),(29,30),(30,34)] {
+                let seq = [StepSeq { slot:0, tokens:&tokens[start..end], start_pos:start, prev:&tokens[..start], all_logits:false }];
+                base.forward_seqs(&seq,&opts1).unwrap();
+                let out = looped.forward_seqs(&seq,&opts3).unwrap();
+                assert_eq!(out.pass_counts,vec![[0,0,end-start]]);
+                assert_eq!(capture_core(&base),capture_core(&looped),"{dtype:?} positions {start}..{end}");
+                contrasted.forward_seqs(&seq,&StepOptions { loop_cd_omega: Some(0.25), ..opts3 }).unwrap();
+                assert_eq!(capture_core(&looped), capture_core(&contrasted));
+                assert_ne!(looped.logits_to_host().unwrap(), contrasted.logits_to_host().unwrap());
+            }
+            assert!(!ModelRunner::can_restore_prefix(&looped,&opts3));
+            let prev = capture_core(&looped);
+            looped.snapshot_slot(0).unwrap();
+            looped.forward_seqs(&[StepSeq { slot:0, tokens:&tokens[34..38], start_pos:34, prev:&tokens[..34], all_logits:true }], &opts3).unwrap();
+            looped.restore_slot(0).unwrap();
+            assert_eq!(capture_core(&looped),prev);
+        }
+    }
+
+    #[test]
+    fn workspace_mixed_halts_select_each_sequence_exit() {
+        select_device(0, None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let arch = synthetic::tiny_arch();
+        synthetic::write_bundle(dir.path(),&arch,None,QuantRecipe::W4G128,13).unwrap();
+        synthetic::write_workspace_sidecar(dir.path(),&arch,2..6,17).unwrap();
+        let bundle = Bundle::open(dir.path()).unwrap();
+        for dtype in [KvDtype::SealKv3,KvDtype::F16] {
+            let mut e = Engine::load(&bundle, EngineConfig { max_seqs:2,max_seq_len:64,max_tokens:64,max_logit_rows:64,
+                kv_pool_tokens:128,kv_dtype:dtype,gpu_ckpts:1,cpu_ckpts:0,spec_snapshots:true,cuda_graphs:false,..Default::default() }).unwrap();
+            e.set_block_table(0,0,&[7,2,9,1]).unwrap();
+            e.set_block_table(1,0,&[8,3,10,4]).unwrap();
+            e.zero_recurrent(0).unwrap(); e.zero_recurrent(1).unwrap();
+            let a: Vec<u32> = (0..16).map(|i| (i*37+3)%500).collect();
+            let b: Vec<u32> = (0..32).map(|i| (i*53+11)%500).collect();
+            let pref = [StepSeq {slot:0,tokens:&a[..15],start_pos:0,prev:&[],all_logits:false},
+                StepSeq {slot:1,tokens:&b[..31],start_pos:0,prev:&[],all_logits:false}];
+            let all = StepOptions { num_loops:3,halt_mode:HaltMode::Syndrome,tau_p1:-1.,tau_p2:-1.,..Default::default() };
+            e.forward_seqs(&pref,&all).unwrap();
+            e.snapshot_slot(0).unwrap(); e.snapshot_slot(1).unwrap();
+            let decode = [StepSeq {slot:0,tokens:&a[15..],start_pos:15,prev:&a[..15],all_logits:false},
+                StepSeq {slot:1,tokens:&b[31..],start_pos:31,prev:&b[..31],all_logits:false}];
+            e.forward_seqs(&decode,&StepOptions::default()).unwrap();
+            let base = e.logits_to_host().unwrap();
+            e.restore_slot(0).unwrap(); e.restore_slot(1).unwrap();
+            e.snapshot_slot(0).unwrap(); e.snapshot_slot(1).unwrap();
+            e.forward_seqs(&decode,&all).unwrap();
+            let full = e.logits_to_host().unwrap();
+            let mut syn = [0f32;2];
+            e.workspace.as_ref().unwrap().syndrome0.copy_to_host_sync(0,&mut syn).unwrap();
+            assert_ne!(syn[0],syn[1]);
+            e.restore_slot(0).unwrap(); e.restore_slot(1).unwrap();
+            let tau = (syn[0]+syn[1])*0.5;
+            let out = e.forward_seqs(&decode,&StepOptions{tau_p1:tau,..all}).unwrap();
+            let mixed = e.logits_to_host().unwrap();
+            let width = arch.vocab_size;
+            for i in 0..2 {
+                let expected = if syn[i] <= tau { &base } else { &full };
+                let counts = if syn[i] <= tau { [1,0,0] } else { [0,0,1] };
+                assert_eq!(out.pass_counts[i],counts);
+                assert_eq!(&mixed[i*width..(i+1)*width], &expected[i*width..(i+1)*width]);
+            }
+        }
     }
 }

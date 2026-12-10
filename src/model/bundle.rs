@@ -135,6 +135,7 @@ pub struct Bundle {
     pub dir: PathBuf,
     pub meta: ZinferMeta,
     pub loop_cfg: Option<LoopConfig>,
+    pub workspace: Option<super::workspace::WorkspaceSidecar>,
     main: TensorFiles,
     loops: TensorFiles,
     refusal: TensorFiles,
@@ -142,6 +143,9 @@ pub struct Bundle {
 }
 impl Bundle {
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_with_sidecar(dir, None)
+    }
+    pub fn open_with_sidecar(dir: &Path, sidecar: Option<&Path>) -> Result<Self> {
         let mut meta_path = dir.join(META_FILE);
         let file = match File::open(&meta_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -180,7 +184,11 @@ impl Bundle {
         if let Some(file) = &meta.sidecars.vision {
             aux.add(&dir.join(file))?;
         }
-        let b = Self { dir: dir.into(), meta, loop_cfg, main, loops, refusal, _aux: aux };
+        let automatic = dir.join("loop_sidecar.safetensors");
+        let workspace = sidecar.or_else(|| (automatic.is_file() && dir.join("loop_sidecar.json").is_file()).then_some(automatic.as_path()))
+            .map(|p| super::workspace::WorkspaceSidecar::open(p, &meta.arch)).transpose()?;
+        let loop_cfg = workspace.as_ref().map(|w| w.loop_config()).or(loop_cfg);
+        let b = Self { dir: dir.into(), meta, loop_cfg, workspace, main, loops, refusal, _aux: aux };
         b.validate()?;
         Ok(b)
     }
@@ -247,7 +255,7 @@ impl Bundle {
         self.loop_tensor(name)?.floats()
     }
     pub fn has_loop_modules(&self) -> bool {
-        self.meta.sidecars.loop_modules.is_some()
+        self.workspace.is_some() || self.meta.sidecars.loop_modules.is_some()
     }
     pub fn overrefusal(&self) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
         if self.meta.sidecars.overrefusal.is_none() {
@@ -271,7 +279,9 @@ impl Bundle {
         for (name, dtype, shape) in expected_dense(a) {
             check(&self.tensor(&name)?, dtype, &shape)?;
         }
-        match (&self.loop_cfg, self.has_loop_modules()) {
+        if let Some(w) = &self.workspace {
+            w.loop_config().validate(a)?;
+        } else { match (&self.loop_cfg, self.has_loop_modules()) {
             (Some(lp), true) => {
                 lp.validate(a)?;
                 for (name, shape) in loop_shapes(a, lp, false) {
@@ -292,6 +302,7 @@ impl Bundle {
             }
             (None, false) => {}
             _ => bail!("loop_config and loop_modules sidecars must be supplied together"),
+        }
         }
         match (&a.ple, self.ple_dir()) {
             (Some(g), Some(p)) => {
@@ -576,7 +587,8 @@ pub mod synthetic {
             let values = random(&mut rng, rows * k, 1. / (k as f32).sqrt(), 0.);
             let mut shape = e.into_iter().collect::<Vec<_>>();
             shape.extend([n, k]);
-            let eligible = k.is_multiple_of(128) && n >= 128 && !name.ends_with("mlp.router");
+            let hq_dense = matches!(recipe, QuantRecipe::DuoRateHqBf16 | QuantRecipe::DuoRateW4Hq) && (name.starts_with("mtp.") || !name.contains(".mlp.experts."));
+            let eligible = !hq_dense && k.is_multiple_of(128) && n >= 128 && !name.ends_with("mlp.router");
             if !eligible {
                 put(&mut tensors, format!("{name}.weight"), shape, Dtype::BF16, &values);
                 continue;
@@ -585,7 +597,7 @@ pub mod synthetic {
                 && name.split('.').nth(1).and_then(|x| x.parse::<usize>().ok()).is_some_and(|i| (4..36).contains(&i));
             let w3 = match recipe {
                 QuantRecipe::DuoRateW3W4 => name.ends_with("mlp.experts.down") || mid_gate_up,
-                QuantRecipe::DuoRate22Gb => mid_gate_up,
+                QuantRecipe::DuoRate22Gb | QuantRecipe::DuoRateHqBf16 => mid_gate_up,
                 QuantRecipe::W4G128 | QuantRecipe::DuoRateW4Hq => false,
             };
             let (dtype, data, s) = if w3 {
@@ -649,6 +661,49 @@ pub mod synthetic {
         fs::write(dir.join(META_FILE), serde_json::to_vec_pretty(&meta)?)?;
         Ok(())
     }
+    /// Nonzero v3 workspace fixture for testing the same loader and transaction
+    /// path on a small model, without requiring the production 35B bundle.
+    pub fn write_workspace_sidecar(dir: &Path, a: &ArchConfig, core: std::ops::Range<usize>, seed: u64) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let (hc, d, rank) = (a.hc_count, a.hidden_size, 16);
+        let dim = hc*d;
+        let layers = vec![core.end-1];
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let mut tensors = Vec::new();
+        let mut add = |name: String, shape: Vec<usize>, dtype, scale| {
+            let values = random(&mut rng, shape.iter().product(), scale, 0.);
+            put(&mut tensors, name, shape, dtype, &values);
+        };
+        for name in ["norm_s.weight","norm_a.weight","g_state_base","g_mix_base"] {
+            add(format!("workspace_entry.{name}"),vec![hc,d],Dtype::F32,0.1);
+        }
+        for name in ["g_state_pass","g_state_rem","g_mix_pass","g_mix_rem"] {
+            add(format!("workspace_entry.{name}"),vec![2,hc,d],Dtype::F32,0.1);
+        }
+        add("workspace_entry.entry_a".into(),vec![rank,2*dim],Dtype::BF16,0.05);
+        add("workspace_entry.entry_b".into(),vec![dim,rank],Dtype::BF16,0.05);
+        for layer in &layers {
+            for name in ["norm.weight","gamma","delta_kappa"] {
+                add(format!("cross_pass_mixers.{layer}.{name}"),vec![hc,d],Dtype::F32,0.1);
+            }
+            for name in ["gamma_pass","gamma_rem","dkappa_pass","dkappa_rem"] {
+                add(format!("cross_pass_mixers.{layer}.{name}"),vec![2,hc,d],Dtype::F32,0.1);
+            }
+            add(format!("cross_pass_mixers.{layer}.mix_a"),vec![rank,dim],Dtype::BF16,0.05);
+            add(format!("cross_pass_mixers.{layer}.mix_b"),vec![dim,rank],Dtype::BF16,0.05);
+        }
+        save(&dir.join("loop_sidecar.safetensors"), &tensors)?;
+        let cfg = serde_json::json!({"version":3,"T_max":3,"loop_config":{
+            "mode":"gated_workspace","core_start":core.start,"core_end":core.end,
+            "num_passes":3,"max_passes":3,"max_trained_passes":3,"hc_count":hc,"hidden_size":d,
+            "entry_rank":rank,"mixer_rank":rank,"per_pass_conditioning":true,"delta_rms_match":true,
+            "mixer_layers":layers,"mixer_source":"core_exit","s_hat_mode":"rms_match",
+            "lora_rank":0,"coda_lora_rank":0,"loop_cd_omega":0,"lora_moe_router":false
+        }});
+        fs::write(dir.join("loop_sidecar.json"),serde_json::to_vec(&cfg)?)?;
+        Ok(())
+    }
+
     pub fn tiny_arch() -> ArchConfig {
         ArchConfig {
             hidden_size: 128,

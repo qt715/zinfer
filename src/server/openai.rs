@@ -24,6 +24,8 @@ pub struct ExtraBody {
     pub num_loops: Option<usize>,
     pub halt_mode: Option<HaltMode>,
     pub spec_mode: Option<SpecMode>,
+    pub tau_p1: Option<f32>,
+    pub tau_p2: Option<f32>,
     pub loop_cd_omega: Option<f32>,
 }
 
@@ -42,12 +44,14 @@ pub fn parse_extra_body(req: &Value) -> Result<ExtraBody, String> {
         })
         .transpose()?;
     let halt_mode = get("halt_mode")
-        .map(|v| v.as_str().and_then(HaltMode::parse).ok_or_else(|| "halt_mode must be off, soft or early_exit".to_string()))
+        .map(|v| v.as_str().and_then(HaltMode::parse).ok_or_else(|| "halt_mode must be off, soft, early_exit, syndrome or auto".to_string()))
         .transpose()?;
     let spec_mode = get("spec_mode")
         .map(|v| v.as_str().and_then(SpecMode::parse).ok_or_else(|| "spec_mode must be off, mtp or loopmax".to_string()))
         .transpose()?;
-    Ok(ExtraBody { num_loops, halt_mode, spec_mode })
+    let tau = |key| get(key).map(|v| v.as_f64().map(|x| x as f32).filter(|x| x.is_finite())
+        .ok_or_else(|| format!("{key} must be a finite number"))).transpose();
+    Ok(ExtraBody { num_loops, halt_mode, spec_mode, tau_p1: tau("tau_p1")?, tau_p2: tau("tau_p2")?, loop_cd_omega: tau("loop_cd_omega")? })
 }
 
 /// Explicit loops > reasoning effort > model alias > configured default.
