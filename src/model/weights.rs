@@ -275,6 +275,7 @@ pub struct ModelWeights {
     pub layers: Vec<LayerWeights>,
     pub mtp: Option<MtpWeights>,
     pub loop_w: Option<LoopWeights>,
+    pub workspace: Option<super::workspace::WorkspaceWeights>,
     pub overrefusal: Option<OverrefusalWeights>,
     pub bytes: usize,
 }
@@ -466,10 +467,13 @@ impl ModelWeights {
         };
 
         let loop_w = match &b.loop_cfg {
+            Some(lp) if lp.mode == LoopMode::GatedWorkspace => None,
             Some(lp) if b.has_loop_modules() => Some(load_loop(&mut ld, lp, &layers, stream)?),
             Some(_) => bail!("bundle has a loop_config but no hua35b_loop_modules sidecar"),
             None => None,
         };
+        let workspace = b.workspace.as_ref().map(super::workspace::WorkspaceWeights::load).transpose()?;
+        ld.bytes += workspace.as_ref().map_or(0, |w| w.bytes);
 
         let overrefusal = match b.overrefusal()? {
             Some((dirs, strength)) => {
@@ -480,7 +484,7 @@ impl ModelWeights {
             None => None,
         };
         stream.synchronize()?;
-        Ok(Self { embed, lm_head, head, layers, mtp, loop_w, overrefusal, bytes: ld.bytes })
+        Ok(Self { embed, lm_head, head, layers, mtp, loop_w, workspace, overrefusal, bytes: ld.bytes })
     }
 }
 

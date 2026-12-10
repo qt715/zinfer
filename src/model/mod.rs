@@ -6,4 +6,5 @@ pub mod bundle;
 pub mod engine;
 pub mod ple;
 pub mod weights;
+pub mod workspace;
 pub mod wsp;

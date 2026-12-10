@@ -295,6 +295,8 @@ mod http {
             max_loops: 3,
             default_halt: HaltMode::Off,
             default_spec: SpecMode::Off,
+            tau_p1: zinfer::model::workspace::TAU_P1,
+            tau_p2: zinfer::model::workspace::TAU_P2,
         };
         let store = Arc::new(Store::in_memory().unwrap());
         (server::app_state(cfg, batcher, tok, None, Some(store), wsp, 248_044), log)
@@ -331,6 +333,8 @@ mod http {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["status"], "ok");
         assert_eq!(v["engine_info"]["mock"], true);
+        assert_eq!(v["tau_p1"], json!(zinfer::model::workspace::TAU_P1));
+        assert_eq!(v["tau_p2"], json!(zinfer::model::workspace::TAU_P2));
         assert_eq!(v["wsp_enabled"], false);
         let (_, v) = call_json(&st, "GET", "/v1/models", None).await;
         let ids: Vec<&str> = v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
@@ -357,9 +361,11 @@ mod http {
         let call = &choice["message"]["tool_calls"][0];
         assert_eq!(call["function"]["name"], "weather");
         assert_eq!(serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(), json!({"city": "Paris"}));
-        assert_eq!(v["zenfer_metrics"]["loops_executed"], 2);
-        assert_eq!(v["zenfer_metrics"]["halt_mode"], "soft");
-        assert_eq!(v["zenfer_metrics"]["spec_mode"], "loopmax");
+        assert_eq!(v["zinfer_metrics"]["loops_executed"], 2);
+        assert_eq!(v["zinfer_metrics"]["halt_mode"], "soft");
+        assert_eq!(v["zinfer_metrics"]["spec_mode"], "loopmax");
+        assert_eq!(v["zinfer_metrics"]["avg_passes"], 2.0);
+        assert!(v["zinfer_metrics"]["pass_counts"][1].as_u64().unwrap() > 0);
         assert!(v["usage"]["completion_tokens"].as_u64().unwrap() > 5);
         assert!(log.lock().loops_seen.contains(&2));
 
