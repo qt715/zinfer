@@ -16,6 +16,7 @@ Zero Python runtime overhead. A single `zinfer` process serves **five distinct w
 
 Plus native extensions over the same server: **World Action Model / GUI action prediction** (`POST /v1/action_predict`, `POST /v1/state/probe`), **Learned Latent Clipboard (`ZLC1`)** (`/v1/clipboard*`), **in-process C ABI & dynamic plugins** (`include/zinfer.h`, `/v1/plugins*`), **Python SDK** (`sdk/python/`), and **guarded Weight-Space Programming** (`/v1/wsp/*`).
 
+- **Draft Technical Report**: [`TECHNICAL_REPORT.md`](TECHNICAL_REPORT.md)
 - **Architecture Specification**: [`DESIGN.md`](DESIGN.md)
 - **Multi-GPU & Consumer Tier Recipes (`12 / 16 / 24 / 32 GB`)**: [`deploy/README.md`](deploy/README.md)
 - **Release History**: [`CHANGELOG.md`](CHANGELOG.md)
