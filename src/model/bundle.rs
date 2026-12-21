@@ -15,6 +15,7 @@ pub enum TensorDtype {
     F32,
     F16,
     BF16,
+    F8E4M3,
     U8,
     I8,
     U32,
@@ -28,6 +29,7 @@ impl TryFrom<Dtype> for TensorDtype {
             Dtype::F32 => Self::F32,
             Dtype::F16 => Self::F16,
             Dtype::BF16 => Self::BF16,
+            Dtype::F8_E4M3 => Self::F8E4M3,
             Dtype::U8 => Self::U8,
             Dtype::I8 => Self::I8,
             Dtype::U32 => Self::U32,
@@ -64,6 +66,8 @@ pub enum QuantKind {
     BF16,
     W4G128,
     W3G128,
+    W2G128,
+    Nvfp4G16,
 }
 impl QuantKind {
     pub fn qtype(self) -> i32 {
@@ -72,6 +76,8 @@ impl QuantKind {
             Self::BF16 => ffi::ZF_Q_BF16,
             Self::W4G128 => ffi::ZF_Q_W4G128,
             Self::W3G128 => ffi::ZF_Q_W3G128,
+            Self::W2G128 => ffi::ZF_Q_W2G128,
+            Self::Nvfp4G16 => ffi::ZF_Q_NVFP4_G16,
         }
     }
 }
@@ -83,6 +89,7 @@ pub struct LinearView<'a> {
     pub k: usize,
     pub data: &'a [u8],
     pub scales: Option<&'a [u8]>,
+    pub scale2: Option<&'a [u8]>,
 }
 #[derive(Debug)]
 struct Entry {
@@ -96,6 +103,7 @@ struct Entry {
 struct TensorFiles {
     maps: Vec<Mmap>,
     index: HashMap<String, Entry>,
+    metadata: HashMap<String, String>,
 }
 impl TensorFiles {
     fn add(&mut self, path: &Path) -> Result<()> {
@@ -103,6 +111,11 @@ impl TensorFiles {
         // Bundles are immutable for the lifetime of their mappings.
         let map = unsafe { Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?;
         let st = SafeTensors::deserialize(&map).with_context(|| format!("parsing {}", path.display()))?;
+        if let Ok((_, meta)) = SafeTensors::read_metadata(&map)
+            && let Some(kv) = meta.metadata()
+        {
+            self.metadata.extend(kv.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
         for (name, view) in st.tensors() {
             ensure!(!self.index.contains_key(&name), "duplicate tensor {name}");
             self.index.insert(
@@ -134,13 +147,23 @@ impl TensorFiles {
 pub struct Bundle {
     pub dir: PathBuf,
     pub meta: ZinferMeta,
+    pub generation_defaults: GenerationDefaults,
     pub loop_cfg: Option<LoopConfig>,
     pub workspace: Option<super::workspace::WorkspaceSidecar>,
+    pub loopres: Option<super::loopres::LoopResSidecar>,
     main: TensorFiles,
     loops: TensorFiles,
     refusal: TensorFiles,
     _aux: TensorFiles,
 }
+
+fn read_optional_json(paths: &[PathBuf]) -> Option<serde_json::Value> {
+    paths.iter().find_map(|p| {
+        let raw = std::fs::read(p).ok()?;
+        serde_json::from_slice(&raw).ok()
+    })
+}
+
 impl Bundle {
     pub fn open(dir: &Path) -> Result<Self> {
         Self::open_with_sidecar(dir, None)
@@ -184,11 +207,47 @@ impl Bundle {
         if let Some(file) = &meta.sidecars.vision {
             aux.add(&dir.join(file))?;
         }
-        let automatic = dir.join("loop_sidecar.safetensors");
-        let workspace = sidecar.or_else(|| (automatic.is_file() && dir.join("loop_sidecar.json").is_file()).then_some(automatic.as_path()))
-            .map(|p| super::workspace::WorkspaceSidecar::open(p, &meta.arch)).transpose()?;
-        let loop_cfg = workspace.as_ref().map(|w| w.loop_config()).or(loop_cfg);
-        let b = Self { dir: dir.into(), meta, loop_cfg, workspace, main, loops, refusal, _aux: aux };
+        let auto_loopres = dir.join("loopres_sidecar.safetensors");
+        let auto_loopres_adapter = dir.join("loopres_adapter/adapter.safetensors");
+        let auto_workspace = dir.join("loop_sidecar.safetensors");
+        let chosen_sidecar = sidecar
+            .or_else(|| (auto_loopres.is_file() && dir.join("loopres_sidecar.json").is_file()).then_some(auto_loopres.as_path()))
+            .or_else(|| (auto_loopres_adapter.is_file() && dir.join("loopres_adapter/adapter_config.json").is_file()).then_some(auto_loopres_adapter.as_path()))
+            .or_else(|| (auto_workspace.is_file() && dir.join("loop_sidecar.json").is_file()).then_some(auto_workspace.as_path()));
+        let (workspace, loopres) = if let Some(p) = chosen_sidecar {
+            if let Some((tp, jp)) = super::loopres::detect_loopres_paths(p)? {
+                (None, Some(super::loopres::LoopResSidecar::open(tp, jp, &meta.arch)?))
+            } else {
+                (Some(super::workspace::WorkspaceSidecar::open(p, &meta.arch)?), None)
+            }
+        } else {
+            (None, None)
+        };
+        let loop_cfg = loopres
+            .as_ref()
+            .map(|lr| lr.loop_config())
+            .or_else(|| workspace.as_ref().map(|w| w.loop_config()))
+            .or(loop_cfg);
+
+        // Layered defaults: Qwen4 upstream (config.json + generation_config.json + safetensors __metadata__)
+        // -> zinfer_meta.json generation_defaults -> optional bundle-local hua_config.json overlay.
+        let hf_cfg = read_optional_json(&[dir.join("config.json"), dir.join("tokenizer/config.json")]);
+        let hf_gen_cfg = read_optional_json(&[dir.join("generation_config.json"), dir.join("tokenizer/generation_config.json")]);
+        let mut generation_defaults = GenerationDefaults::qwen4_base().overlay(&GenerationDefaults::from_hf_sources(
+            hf_cfg.as_ref(),
+            hf_gen_cfg.as_ref(),
+            Some(&main.metadata),
+        ));
+        if let Some(meta_defaults) = &meta.generation_defaults {
+            generation_defaults = generation_defaults.overlay(meta_defaults);
+        }
+        if let Some(hua_raw) = read_optional_json(&[dir.join("hua_config.json")])
+            && let Ok(hua_defaults) = serde_json::from_value::<GenerationDefaults>(hua_raw)
+        {
+            generation_defaults = generation_defaults.overlay(&hua_defaults);
+        }
+
+        let b = Self { dir: dir.into(), meta, generation_defaults, loop_cfg, workspace, loopres, main, loops, refusal, _aux: aux };
         b.validate()?;
         Ok(b)
     }
@@ -205,7 +264,8 @@ impl Bundle {
         let dense = format!("{name}.weight");
         let packed = format!("{name}.qweight");
         let scale = format!("{name}.scales");
-        let (w, kind, s) = if self.has(&dense) {
+        let scale2_name = format!("{name}.scale2");
+        let (w, kind, s, s2) = if self.has(&dense) {
             ensure!(!self.has(&packed) && !self.has(&scale), "{name}: both dense and quantized encodings");
             let w = self.tensor(&dense)?;
             let kind = match w.dtype {
@@ -213,15 +273,19 @@ impl Bundle {
                 TensorDtype::BF16 => QuantKind::BF16,
                 d => bail!("{dense}: invalid linear dtype {d:?}"),
             };
-            (w, kind, None)
+            (w, kind, None, None)
         } else {
             let w = self.tensor(&packed)?;
-            let kind = match w.dtype {
-                TensorDtype::U8 => QuantKind::W4G128,
-                TensorDtype::U32 => QuantKind::W3G128,
-                d => bail!("{packed}: invalid quantized dtype {d:?}"),
+            let sc = self.tensor(&scale)?;
+            let kind = match (w.dtype, sc.dtype) {
+                (TensorDtype::U8, TensorDtype::F8E4M3) => QuantKind::Nvfp4G16,
+                (TensorDtype::U8, TensorDtype::F16) => QuantKind::W4G128,
+                (TensorDtype::U32, TensorDtype::F16) => QuantKind::W3G128,
+                (TensorDtype::I8, TensorDtype::F16) => QuantKind::W2G128,
+                (wd, sd) => bail!("{packed}: invalid quantized dtype pair ({wd:?}, scales={sd:?})"),
             };
-            (w, kind, Some(self.tensor(&scale)?))
+            let s2 = if self.has(&scale2_name) { Some(self.tensor(&scale2_name)?) } else { None };
+            (w, kind, Some(sc), s2)
         };
         let (experts, n, width) = match w.shape.as_slice() {
             [n, k] => (None, *n, *k),
@@ -231,19 +295,47 @@ impl Bundle {
         ensure!(n > 0 && width > 0 && experts != Some(0), "{}: zero linear dimension", w.name);
         let k = match kind {
             QuantKind::F32 | QuantKind::BF16 => width,
-            QuantKind::W4G128 => width * 2,
+            QuantKind::W4G128 | QuantKind::Nvfp4G16 => width * 2,
+            QuantKind::W2G128 => width * 4,
             QuantKind::W3G128 => {
                 ensure!(width.is_multiple_of(3), "{packed}: W3 width not divisible by 3");
                 width / 3 * 32
             }
         };
         if let Some(s) = &s {
-            ensure!(k.is_multiple_of(128), "{packed}: quantized k must be divisible by 128");
-            let mut expected = w.shape.clone();
-            *expected.last_mut().unwrap() = k / 128;
-            check(s, TensorDtype::F16, &expected)?;
+            if kind == QuantKind::Nvfp4G16 {
+                ensure!(k.is_multiple_of(16), "{packed}: NVFP4 k must be divisible by 16");
+                let mut expected = w.shape.clone();
+                *expected.last_mut().unwrap() = k / 16;
+                check(s, TensorDtype::F8E4M3, &expected)?;
+            } else {
+                ensure!(k.is_multiple_of(128), "{packed}: quantized k must be divisible by 128");
+                let mut expected = w.shape.clone();
+                *expected.last_mut().unwrap() = k / 128;
+                check(s, TensorDtype::F16, &expected)?;
+            }
         }
-        Ok(LinearView { kind, experts, n, k, data: w.bytes, scales: s.map(|s| s.bytes) })
+        if let Some(s2) = &s2 {
+            ensure!(kind == QuantKind::Nvfp4G16, "{scale2_name}: scale2 is only valid for NVFP4 tensors");
+            ensure!(s2.dtype == TensorDtype::F32, "{scale2_name}: expected F32, got {:?}", s2.dtype);
+            match experts {
+                None => ensure!(s2.shape == [1] || s2.shape.is_empty(), "{scale2_name}: expected [1] or [], got {:?}", s2.shape),
+                Some(e) => ensure!(
+                    s2.shape == [e] || s2.shape == [e, 2],
+                    "{scale2_name}: expected [{e}] or [{e}, 2], got {:?}",
+                    s2.shape
+                ),
+            }
+        }
+        Ok(LinearView {
+            kind,
+            experts,
+            n,
+            k,
+            data: w.bytes,
+            scales: s.map(|s| s.bytes),
+            scale2: s2.map(|s2| s2.bytes),
+        })
     }
     pub fn f32_vec(&self, name: &str) -> Result<Vec<f32>> {
         self.tensor(name)?.floats()
@@ -255,7 +347,7 @@ impl Bundle {
         self.loop_tensor(name)?.floats()
     }
     pub fn has_loop_modules(&self) -> bool {
-        self.workspace.is_some() || self.meta.sidecars.loop_modules.is_some()
+        self.loopres.is_some() || self.workspace.is_some() || self.meta.sidecars.loop_modules.is_some()
     }
     pub fn overrefusal(&self) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
         if self.meta.sidecars.overrefusal.is_none() {
@@ -279,7 +371,9 @@ impl Bundle {
         for (name, dtype, shape) in expected_dense(a) {
             check(&self.tensor(&name)?, dtype, &shape)?;
         }
-        if let Some(w) = &self.workspace {
+        if let Some(lr) = &self.loopres {
+            lr.loop_config().validate(a)?;
+        } else if let Some(w) = &self.workspace {
             w.loop_config().validate(a)?;
         } else { match (&self.loop_cfg, self.has_loop_modules()) {
             (Some(lp), true) => {
@@ -356,7 +450,12 @@ fn layer_linears(a: &ArchConfig, p: &str, kind: LayerKind, out: &mut Vec<LinearS
 }
 pub fn expected_linears(a: &ArchConfig) -> Vec<LinearSpec> {
     let (d, h, r) = (a.hidden_size, a.hc_dim(), a.hc_low_rank);
-    let mut v = vec![("hc_head.down".into(), None, r, h), ("hc_head.up".into(), None, h, r)];
+    let mut v = vec![
+        ("embed_tokens".into(), None, a.vocab_size, d),
+        ("lm_head".into(), None, a.vocab_size, d),
+        ("hc_head.down".into(), None, r, h),
+        ("hc_head.up".into(), None, h, r),
+    ];
     for (l, &kind) in a.layer_types.iter().enumerate() {
         let p = format!("layers.{l}");
         layer_linears(a, &p, kind, &mut v);
@@ -399,8 +498,6 @@ fn dense_layer(a: &ArchConfig, p: &str, kind: LayerKind, out: &mut Vec<DenseSpec
 fn expected_dense(a: &ArchConfig) -> Vec<DenseSpec> {
     use TensorDtype::*;
     let mut v = vec![
-        ("embed_tokens.weight".into(), BF16, vec![a.vocab_size, a.hidden_size]),
-        ("lm_head.weight".into(), BF16, vec![a.vocab_size, a.hidden_size]),
         ("hc_head.norm.weight".into(), F32, vec![a.hc_dim()]),
     ];
     for (l, &kind) in a.layer_types.iter().enumerate() {
@@ -530,6 +627,46 @@ pub mod quant {
             })
             .collect()
     }
+    /// Centered symmetric odd-integer 2-bit group-128 quantization: u in {0..3} -> q = 2u - 3 in {-3,-1,+1,+3}.
+    pub fn quantize_w2g128(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<f16>) {
+        assert!(k.is_multiple_of(128) && w.len() == n * k);
+        let mut q = vec![0u8; n * k / 4];
+        let mut scales = Vec::with_capacity(n * k / 128);
+        for (g, chunk) in w.chunks_exact(128).enumerate() {
+            let max = chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let mut s = if max == 0.0 { 1.0 } else { max / 3.0 };
+            let mut codes = [0u8; 128];
+            for _ in 0..4 {
+                let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+                let (mut num, mut den) = (0.0f32, 0.0f32);
+                for (i, &v) in chunk.iter().enumerate() {
+                    let u = ((v * inv + 3.0) * 0.5).round().clamp(0.0, 3.0) as u8;
+                    codes[i] = u;
+                    let qv = (u as i32 * 2 - 3) as f32;
+                    num += v * qv;
+                    den += qv * qv;
+                }
+                if den > 0.0 && num > 0.0 {
+                    s = f16::from_f32(num / den).to_f32();
+                }
+            }
+            scales.push(f16::from_f32(if max == 0.0 { 0.0 } else { s }));
+            let base = g * 32;
+            for i in 0..128 {
+                q[base + (i >> 2)] |= (codes[i] & 3) << ((i & 3) * 2);
+            }
+        }
+        (q, scales)
+    }
+    pub fn dequantize_w2g128(q: &[u8], s: &[f16], n: usize, k: usize) -> Vec<f32> {
+        assert!(k.is_multiple_of(128) && q.len() == n * k / 4 && s.len() == n * k / 128);
+        (0..n * k)
+            .map(|i| {
+                let u = ((q[i >> 2] >> ((i & 3) * 2)) & 3) as i32;
+                (u * 2 - 3) as f32 * s[i / 128].to_f32()
+            })
+            .collect()
+    }
 }
 
 pub mod synthetic {
@@ -587,20 +724,63 @@ pub mod synthetic {
             let values = random(&mut rng, rows * k, 1. / (k as f32).sqrt(), 0.);
             let mut shape = e.into_iter().collect::<Vec<_>>();
             shape.extend([n, k]);
-            let hq_dense = matches!(recipe, QuantRecipe::DuoRateHqBf16 | QuantRecipe::DuoRateW4Hq) && (name.starts_with("mtp.") || !name.contains(".mlp.experts."));
-            let eligible = !hq_dense && k.is_multiple_of(128) && n >= 128 && !name.ends_with("mlp.router");
+            let keep_embed_bf16 = name == "embed_tokens" && !matches!(recipe, QuantRecipe::DuoRate12Gb | QuantRecipe::DuoRate16Gb);
+            let keep_lm_bf16 = name == "lm_head" && !matches!(recipe, QuantRecipe::DuoRate12Gb);
+            let hq_dense = matches!(recipe, QuantRecipe::DuoRateHqBf16 | QuantRecipe::DuoRateW4Hq | QuantRecipe::DuoRate32Gb | QuantRecipe::Nvfp4) && (name.starts_with("mtp.") || !name.contains(".mlp.experts."));
+            let is_nvfp4 = recipe == QuantRecipe::Nvfp4;
+            let k_align = if is_nvfp4 { 16 } else { 128 };
+            let min_n = if is_nvfp4 { 16 } else { 128 };
+            let eligible = !keep_embed_bf16 && !keep_lm_bf16 && !hq_dense && k.is_multiple_of(k_align) && n >= min_n && !name.ends_with("mlp.router");
             if !eligible {
                 put(&mut tensors, format!("{name}.weight"), shape, Dtype::BF16, &values);
                 continue;
             }
+            if is_nvfp4 {
+                // Pack synthetic E2M1 nibbles (lo = even, hi = odd) + valid FP8 E4M3 scales + F32 scale2.
+                let mut q = vec![0u8; rows * (k / 2)];
+                for b in &mut q {
+                    let lo = rng.random_range(0u8..16);
+                    let hi = rng.random_range(0u8..16);
+                    *b = (lo & 0x0F) | (hi << 4);
+                }
+                // Positive normal FP8 E4M3 bytes in [0x20..0x48] (0.125 .. 4.0) — strictly finite, nonzero.
+                let mut sc = vec![0u8; rows * (k / 16)];
+                for s in &mut sc {
+                    *s = rng.random_range(0x20u8..0x48u8);
+                }
+                let mut q_shape = shape.clone();
+                *q_shape.last_mut().unwrap() = k / 2;
+                tensors.push((format!("{name}.qweight"), Dtype::U8, q_shape, q));
+                let mut s_shape = shape.clone();
+                *s_shape.last_mut().unwrap() = k / 16;
+                tensors.push((format!("{name}.scales"), Dtype::F8_E4M3, s_shape, sc));
+                let (s2_shape, s2_len) = match e {
+                    Some(ne) if name.ends_with("mlp.experts.gate_up") => (vec![ne, 2], ne * 2),
+                    Some(ne) => (vec![ne], ne),
+                    None => (vec![1], 1),
+                };
+                let s2_vals: Vec<f32> = (0..s2_len).map(|_| rng.random_range(0.005f32..0.05f32)).collect();
+                put(&mut tensors, format!("{name}.scale2"), s2_shape, Dtype::F32, &s2_vals);
+                continue;
+            }
             let mid_gate_up = name.ends_with("mlp.experts.gate_up")
                 && name.split('.').nth(1).and_then(|x| x.parse::<usize>().ok()).is_some_and(|i| (4..36).contains(&i));
-            let w3 = match recipe {
-                QuantRecipe::DuoRateW3W4 => name.ends_with("mlp.experts.down") || mid_gate_up,
-                QuantRecipe::DuoRate22Gb | QuantRecipe::DuoRateHqBf16 => mid_gate_up,
-                QuantRecipe::W4G128 | QuantRecipe::DuoRateW4Hq => false,
+            let w2 = match recipe {
+                QuantRecipe::DuoRate12Gb => name.ends_with("mlp.experts.gate_up") || name.ends_with("mlp.experts.down"),
+                QuantRecipe::DuoRate16Gb => mid_gate_up,
+                _ => false,
             };
-            let (dtype, data, s) = if w3 {
+            let w3 = !w2 && match recipe {
+                QuantRecipe::DuoRateW3W4 => name.ends_with("mlp.experts.down") || mid_gate_up,
+                QuantRecipe::DuoRate22Gb | QuantRecipe::DuoRate24Gb | QuantRecipe::DuoRateHqBf16 => mid_gate_up,
+                QuantRecipe::DuoRate16Gb => name.ends_with("mlp.experts.down") || name.ends_with("mlp.experts.gate_up"),
+                QuantRecipe::W4G128 | QuantRecipe::DuoRateW4Hq | QuantRecipe::DuoRate32Gb | QuantRecipe::DuoRate12Gb | QuantRecipe::Nvfp4 => false,
+            };
+            let (dtype, data, s) = if w2 {
+                let (q, s) = quant::quantize_w2g128(&values, rows, k);
+                *shape.last_mut().unwrap() = k / 4;
+                (Dtype::I8, q, s)
+            } else if w3 {
                 let (q, s) = quant::quantize_w3g128(&values, rows, k);
                 *shape.last_mut().unwrap() = k / 32 * 3;
                 (Dtype::U32, q.into_iter().flat_map(u32::to_le_bytes).collect(), s)
@@ -654,9 +834,13 @@ pub mod synthetic {
             version: META_VERSION,
             model_name: "synthetic".into(),
             arch: a.clone(),
-            quant: QuantSpec { recipe, group_size: 128 },
+            quant: QuantSpec { recipe, group_size: if recipe == QuantRecipe::Nvfp4 { 16 } else { 128 } },
             weights: vec![file.into()],
             sidecars,
+            generation_defaults: None,
+            dora_folded: false,
+            base_model_sha: None,
+            dora_delta_sha: None,
         };
         fs::write(dir.join(META_FILE), serde_json::to_vec_pretty(&meta)?)?;
         Ok(())

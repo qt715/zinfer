@@ -4,3 +4,4 @@
 pub mod batcher;
 pub mod pool;
 pub mod radix;
+pub mod suffix_draft;

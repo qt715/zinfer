@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zinfer-sdk"
+version = "0.1.0"
+description = "Zero-Decode Internal-State SDK for zinfer / Hua-35B (Spotlight, Rerank, Shared-Backbone Embeddings, SystemOne Decisions, StateProbe, and CUA grounding)"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["zinfer_sdk*"]

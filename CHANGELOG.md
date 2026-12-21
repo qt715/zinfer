@@ -3,8 +3,43 @@
 All notable changes to `zinfer` are documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - 2026-12-08
+## [0.2.0-preview] - 2026-12-21
 
+### Added
+- **5-in-1 All-in-One Shared-Weights Serving**:
+  - Added `/v1/embeddings`, `/v1/rerank`, `/v1/spotlight`, and `/v1/spotlight/lines` alongside `/v1/chat/completions`, `/v1/decisions`, and `/v1/systemone` — all sharing one trunk weight footprint with zero model swapping.
+- **NVFP4 MoE + Pure-Additive DoRA Sidecar (`csrc/zinfer_nvfp4_moe.cu`, `src/model/dora_delta.rs`)**:
+  - Native Blackwell `sm_120a` NVFP4 (`FP4 E2M1` + `FP8 E4M3` block-16 scales) fused MoE kernels, CUDA-graph-safe runtime DoRA delta injection (`--dora-delta`), and `tools/export_nvfp4_bundle.py`.
+- **Next-Gen Lossless Speculative Decoding (`src/model/spec_runtime.rs`, `src/model/hyperspec_v2.rs`, `src/model/jetflash.rs`, `csrc/zinfer_spec_draft.cu`)**:
+  - Added native `DFlash-2` parallel block-diffusion drafter (`--spec-mode dflash2`), `JetSpec` / `TreeSpark` CUDA-graphed tree verification, Optimal Block Verification (OBV), `SuffixDraft` prompt-ngram drafting, and distribution-preserving stochastic verification (`T=0.6..1.0`).
+- **SealKV2.5-Polar & Consumer 12/16/24/32 GB Recipes (`deploy/recipes/`, `src/model/presets.rs`)**:
+  - Added 12 self-describing JSON serving recipes (`12 / 16 / 24 / 32 GB` × `max_context / max_performance / max_features`), expert host-offload / residency budgeting, and `SealKV2.5-Polar` KV compression.
+- **Omni-Modal Vision, Audio & World Action Model (`csrc/zinfer_mm.cu`, `src/model/vision.rs`, `src/model/audio.rs`, `src/model/action_predictor.rs`)**:
+  - Native multimodal encoder paths + `/v1/action_predict` & `/v1/state/probe` endpoints.
+- **Public C ABI, Dynamic Plugins & Python SDK (`include/zinfer.h`, `src/capi.rs`, `src/plugin.rs`, `examples/`, `sdk/python/`)**:
+  - Added `zinfer.h` C ABI, dynamic plugin host (`/v1/plugins`), C examples, and `zinfer_sdk` Python package.
+
+## [0.1.1] - 2026-12-16
+
+### Added
+- **Learned Latent Clipboard (`ZLC1`) & Hybrid BM25 / Latent-Cosine Store (`--clipboard-sidecar`, `/v1/clipboard*`)**:
+  - Added `src/model/clipboard.rs`: orthonormal Rademacher-FWHT `Q4+RHT` codec (`272 B/slot` @ `d=512`, `>0.994` cosine, zero-iFWHT RHT-domain cosine scoring), SHA-256 content-addressed `lc_<24 hex>` handles, synthetic Radix slot keys (`0x8000_0000 | hash31`), and zero-VRAM CPU `ClipboardProjector` (`mm_embeds` injection preserving `rope_delta=0` for full MTP-3 + CUDA graphs).
+  - Added SQLite FTS5 BM25 (`tokenchars '_./:-'`) + latent cosine RRF hybrid store (`src/server/persistence.rs`), HTTP `/v1/clipboard{,/search,/{id}}`, `extra_body.clipboard_refs` / `clipboard_query` auto-injection, and PLE-safe `SlotMeta::radix_overrides` (`src/scheduler/pool.rs`, `batcher.rs`) for multi-turn Radix prefix-cache hits across clipboard slots.
+- **Layer-28 Linear Entropy Probe Halting (`--halt-mode entropy_probe`)**:
+  - Added `HaltMode::EntropyProbe` (`src/model/arch.rs`, `src/model/workspace.rs`, `src/model/workspace_run.rs`) and fused CUDA kernel `zf_workspace_entropy_probe` (`csrc/zinfer_loop_cram.cu`, `csrc/zinfer_kernels.h`) evaluating `expm1(clip(dot(rms_norm(mean_hc(x)), w) + b, 0, 5))` on Layer-28 hidden states using optional `8 KiB` `entropy_probe.weight` (`[2048]` F32) + `entropy_probe.bias` (`[1]` F32) tensors embedded in 48-tensor v3 `loop_sidecar.safetensors`.
+  - Supports **binary `T=1/T=3` routing (`--tau-p1 0.35 --tau-p2 -1.0`)**, halting low-entropy tokens at `T=1` and sending high-entropy tokens straight to `T=3` (skipping intermediate `T=2`).
+  - Added `commit_p1` 1–3× depth over layers `[12..28)`, `HaltMode::Syndrome` (`--halt-mode syndrome`) & `HaltMode::PhaseLatch`, pre-coda `loop_cd_omega` contrastive decoding, and native GPU `self_certainty_*` / `deepconf_*` / `pass_counts` / `avg_passes` reporting in `zinfer_metrics`.
+- **Shared-Weights 2-in-1 Clef-2 Decision Engine (`--decision-sidecar`)**:
+  - In-process `JointSchemaHead` (`src/model/decision.rs`) serving `POST /v1/decisions`, `POST /decisions`, and `POST /v1/systemone` (`0` output tokens, zero LoRA switching, `~11–41 ms` GPU head latency).
+- **Next Concept Modeling (`--ncm-sidecar`) & 32K–131K Long Output**:
+  - Native CUDA-graph + MTP-3 safe SPHERE NCM sidecar (`src/model/ncm.rs`, `csrc/zinfer_ncm.cu`) with streak hysteresis + clean boundary grace, default `max_tokens=32767` (up to `131072`), and `MTP_KV_WINDOW=16384` with FP16 BOS sink preservation.
+- **Multi-Arch CUDA (`sm_80/86/89/90a/120a`) & GSQ+RCO Quantization**:
+  - Portable multi-arch dispatch (`ada-16g-laptop-1m`, `ampere-24g`, `blackwell-32g`, `hopper-80g`), `duorate_w4_hq`, `duorate_12gb` (`15.27 GiB` live at 1M `sealkv2`), FP8 E4M3 / NVFP4 dense linear paths, and SealKV rollback parity.
+
+### Changed
+- Rebranded binary/crate from `zenfer` to **`zinfer`**; defaulted `serve` to the `1M`-context `sealkv3` + zero-rerun `mtp` recipe.
+
+## [0.1.0] - 2026-12-08
 Initial standalone release of `zinfer` — native Rust 2024 + CUDA (`sm_120`) inference engine for `Hua-35B` (`Qwen4-35B-A3B-UpLoop`), succeeding `warpd` (WARP).
 
 ### Added

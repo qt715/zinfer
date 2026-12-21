@@ -159,3 +159,128 @@ fn workspace_contrast_preserves_each_stream_rms() {
         }
     }
 }
+
+#[test]
+fn workspace_entropy_probe_matches_reference() {
+    select_device(0, None).unwrap();
+    let stream = Stream::new().unwrap();
+    let (t, hc, d) = (4usize, 4usize, 2048usize);
+    let x: Vec<f32> = (0..t * hc * d).map(|i| ((i * 19 % 503) as f32 - 251.) / 128.).collect();
+    let w: Vec<f32> = (0..d).map(|i| ((i * 31 % 257) as f32 - 128.) / 256.).collect();
+    let b: f32 = 0.42;
+    let d_x = DeviceBuffer::from_slice(&x).unwrap();
+    let d_w = DeviceBuffer::from_slice(&w).unwrap();
+    let d_out = DeviceBuffer::alloc(t * 4).unwrap();
+    kcheck(
+        unsafe { ffi::zf_workspace_entropy_probe(d_x.as_ptr(), d_w.as_ptr(), b, t as i32, hc as i32, d as i32, d_out.as_ptr(), stream.raw()) },
+        "entropy_probe",
+    ).unwrap();
+    stream.synchronize().unwrap();
+    let mut got = vec![0f32; t];
+    d_out.copy_to_host_sync(0, &mut got).unwrap();
+    for tok in 0..t {
+        let mut m = vec![0f64; d];
+        for a in 0..hc {
+            for i in 0..d {
+                m[i] += f64::from(x[(tok * hc + a) * d + i]) / hc as f64;
+            }
+        }
+        let rms = (m.iter().map(|v| v * v).sum::<f64>() / d as f64).sqrt() + 1e-6;
+        let dot: f64 = m.iter().zip(&w).map(|(&mv, &wv)| mv * f64::from(wv)).sum();
+        let z = (dot / rms + f64::from(b)).clamp(0.0, 5.0);
+        let expected = z.exp_m1() as f32;
+        assert!((got[tok] - expected).abs() < 1e-4, "tok {tok}: got={} expected={expected}", got[tok]);
+    }
+}
+
+#[test]
+fn workspace_radix_prefix_cache_reuses_and_isolates_options() {
+    use zinfer::model::{
+        arch::{HaltMode, QuantRecipe},
+        bundle::{Bundle, synthetic},
+        engine::{Engine, EngineConfig, KvDtype},
+    };
+    use zinfer::scheduler::{
+        batcher::{ModelRunner, StepOptions, StepSeq},
+        pool::PagedSwarmPool,
+    };
+    select_device(0, None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let arch = synthetic::tiny_arch();
+    synthetic::write_bundle(dir.path(), &arch, None, QuantRecipe::W4G128, 19).unwrap();
+    synthetic::write_workspace_sidecar(dir.path(), &arch, 2..6, 23).unwrap();
+    let bundle = Bundle::open(dir.path()).unwrap();
+
+    let opts_a = StepOptions { num_loops: 3, halt_mode: HaltMode::Syndrome, tau_p1: -1.0, tau_p2: -1.0, loop_cd_omega: Some(0.25) };
+    let opts_b = StepOptions { tau_p1: 2.5, ..opts_a };
+    let opts_c = StepOptions { loop_cd_omega: Some(0.0), ..opts_a };
+    let opts_c_default = StepOptions { loop_cd_omega: None, ..opts_a };
+    let opts_t1 = StepOptions::default();
+    let tokens: Vec<u32> = (0..40).map(|i| (i * 41 + 7) % 500).collect();
+
+    for dtype in [KvDtype::SealKv3, KvDtype::F16] {
+        let cfg = EngineConfig {
+            max_seqs: 2,
+            max_seq_len: 64,
+            max_tokens: 64,
+            max_logit_rows: 64,
+            kv_pool_tokens: 128,
+            kv_dtype: dtype,
+            gpu_ckpts: 4,
+            cpu_ckpts: 4,
+            spec_snapshots: true,
+            cuda_graphs: false,
+            ..Default::default()
+        };
+        let engine = Engine::load(&bundle, cfg).unwrap();
+        assert!(engine.cacheable_prefix(&opts_a));
+        assert!(engine.cacheable_prefix(&opts_t1));
+        assert_eq!(engine.prefix_cache_key(&opts_t1), 1);
+        let key_a = engine.prefix_cache_key(&opts_a);
+        let key_b = engine.prefix_cache_key(&opts_b);
+        let key_c = engine.prefix_cache_key(&opts_c);
+        assert_ne!(key_a, 1);
+        assert_ne!(key_a, 3);
+        assert_ne!(key_a, key_b);
+        assert_ne!(key_a, key_c);
+        assert_eq!(key_c, engine.prefix_cache_key(&opts_c_default));
+
+        let mut pool = PagedSwarmPool::new(engine, 2, 128, 64, 4, 4);
+        // Turn 1: prefill 32 tokens (2 full pages), checkpoint at 32, then continue 32..40 as reference.
+        let (s1, m1) = pool.acquire_slot(&tokens[..40], key_a, false).unwrap().unwrap();
+        assert_eq!(m1, 0);
+        assert!(pool.ensure_blocks(s1, 40).unwrap());
+        pool.backend
+            .forward_seqs(&[StepSeq { slot: s1, tokens: &tokens[..32], start_pos: 0, prev: &[], all_logits: false }], &opts_a)
+            .unwrap();
+        {
+            let sm = pool.slot_mut(s1);
+            sm.tokens.extend_from_slice(&tokens[..32]);
+            sm.seq_len = 32;
+        }
+        pool.checkpoint_slot(s1).unwrap();
+        pool.backend
+            .forward_seqs(&[StepSeq { slot: s1, tokens: &tokens[32..40], start_pos: 32, prev: &tokens[..32], all_logits: false }], &opts_a)
+            .unwrap();
+        let ref_logits = pool.backend.logits_to_host().unwrap();
+        pool.release_slot(s1, true).unwrap();
+
+        // Turn 2 (same workspace options): must restore 32 cached tokens and produce byte-identical logits.
+        let (s2, m2) = pool.acquire_slot(&tokens[..40], key_a, false).unwrap().unwrap();
+        assert_eq!(m2, 32, "{dtype:?}: expected full 32-token radix hit");
+        assert!(pool.ensure_blocks(s2, 40).unwrap());
+        pool.backend
+            .forward_seqs(&[StepSeq { slot: s2, tokens: &tokens[32..40], start_pos: 32, prev: &tokens[..32], all_logits: false }], &opts_a)
+            .unwrap();
+        let cached_logits = pool.backend.logits_to_host().unwrap();
+        assert_eq!(ref_logits, cached_logits, "{dtype:?}: radix-restored logits diverged from direct continuation");
+        pool.release_slot(s2, false).unwrap();
+
+        // Turn 3 (different tau_p1 or loop_cd_omega or T=1): must NOT reuse Turn 1's coda checkpoint.
+        for other_key in [key_b, key_c, 1] {
+            let (s3, m3) = pool.acquire_slot(&tokens[..40], other_key, false).unwrap().unwrap();
+            assert_eq!(m3, 0, "{dtype:?}: option-mismatched key {other_key} unexpectedly hit cache");
+            pool.release_slot(s3, false).unwrap();
+        }
+    }
+}

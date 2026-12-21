@@ -1,3 +1,6 @@
+use crate::model::clipboard::{
+    ClipboardEntry, ClipboardFormat, ClipboardSearchHit, PreparedLatentQuery, fuse_bm25_and_latent, sanitize_fts5_query,
+};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
 use regex::Regex;
@@ -128,7 +131,23 @@ impl Store {
                 tags TEXT NOT NULL, created_at REAL NOT NULL);
              CREATE TABLE IF NOT EXISTS wsp_audit (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, version INTEGER NOT NULL, action TEXT NOT NULL,
-                detail TEXT NOT NULL, created_at REAL NOT NULL);",
+                detail TEXT NOT NULL, created_at REAL NOT NULL);
+             CREATE TABLE IF NOT EXISTS latent_clipboard (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL DEFAULT '',
+                space_id TEXT NOT NULL,
+                fmt TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                n_slots INTEGER NOT NULL,
+                data BLOB NOT NULL,
+                gloss TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '[]',
+                symbols TEXT NOT NULL DEFAULT '[]',
+                created_at REAL NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_lc_space_session ON latent_clipboard(space_id, session_id, created_at DESC);
+             CREATE VIRTUAL TABLE IF NOT EXISTS latent_clipboard_fts USING fts5(
+                id UNINDEXED, gloss, tags, symbols,
+                tokenize='unicode61 tokenchars ''_./:-''');",
         )?;
         Ok(Self { conn: Mutex::new(conn) })
     }
@@ -278,4 +297,209 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+
+    pub fn put_clipboard(&self, entry: &ClipboardEntry) -> Result<()> {
+        let tags_json = serde_json::to_string(&entry.tags)?;
+        let symbols_json = serde_json::to_string(&entry.symbols)?;
+        let tags_fts = entry.tags.join(" ");
+        let symbols_fts = entry.symbols.join(" ");
+        let ts = if entry.created_at > 0.0 { entry.created_at } else { now() };
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO latent_clipboard
+                (id, session_id, space_id, fmt, dim, n_slots, data, gloss, tags, symbols, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                session_id = CASE WHEN excluded.session_id <> '' THEN excluded.session_id ELSE latent_clipboard.session_id END,
+                gloss = CASE WHEN excluded.gloss <> '' THEN excluded.gloss ELSE latent_clipboard.gloss END,
+                tags = CASE WHEN excluded.tags <> '[]' THEN excluded.tags ELSE latent_clipboard.tags END,
+                symbols = CASE WHEN excluded.symbols <> '[]' THEN excluded.symbols ELSE latent_clipboard.symbols END",
+            params![
+                entry.id,
+                entry.session_id,
+                entry.space_id,
+                entry.fmt.as_str(),
+                entry.dim as i64,
+                entry.n_slots as i64,
+                entry.data,
+                entry.gloss,
+                tags_json,
+                symbols_json,
+                ts,
+            ],
+        )?;
+        tx.execute("DELETE FROM latent_clipboard_fts WHERE id = ?1", params![entry.id])?;
+        tx.execute(
+            "INSERT INTO latent_clipboard_fts (id, gloss, tags, symbols) VALUES (?1, ?2, ?3, ?4)",
+            params![entry.id, entry.gloss, tags_fts, symbols_fts],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_clipboard(&self, id: &str) -> Result<Option<ClipboardEntry>> {
+        let conn = self.conn.lock();
+        let mut st = conn.prepare(
+            "SELECT id, session_id, space_id, fmt, dim, n_slots, data, gloss, tags, symbols, created_at
+             FROM latent_clipboard WHERE id = ?1",
+        )?;
+        let row = st.query_row(params![id], clipboard_row).optional()?;
+        Ok(row)
+    }
+
+    pub fn list_clipboard(&self, session_id: Option<&str>, space_id: Option<&str>, limit: usize) -> Result<Vec<ClipboardEntry>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.conn.lock();
+        let mut st = conn.prepare(
+            "SELECT id, session_id, space_id, fmt, dim, n_slots, data, gloss, tags, symbols, created_at
+             FROM latent_clipboard
+             WHERE (?1 IS NULL OR session_id = ?1)
+               AND (?2 IS NULL OR space_id = ?2)
+             ORDER BY created_at DESC, id DESC LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![session_id, space_id, limit], clipboard_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Hybrid BM25 (SQLite FTS5) + zero-iFWHT RHT-domain Latent Cosine search fused via weighted RRF.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_clipboard_hybrid(
+        &self,
+        text_query: Option<&str>,
+        latent_query: Option<&[f32]>,
+        space_id: Option<&str>,
+        session_id: Option<&str>,
+        top_k: usize,
+        bm25_weight: f32,
+        latent_weight: f32,
+        include_data: bool,
+    ) -> Result<Vec<ClipboardSearchHit>> {
+        let top_k = top_k.clamp(1, 256);
+        let candidate_cap = (top_k * 8).clamp(64, 2048);
+        let fts_q = text_query.and_then(sanitize_fts5_query);
+        let prepared_q = latent_query.map(PreparedLatentQuery::new).transpose()?;
+
+        let conn = self.conn.lock();
+        let mut by_id: std::collections::HashMap<String, ClipboardEntry> = std::collections::HashMap::new();
+        let mut bm25_ranked: Vec<(String, f32)> = Vec::new();
+
+        if let Some(fts_match) = fts_q.as_deref() {
+            let mut st = conn.prepare(
+                "SELECT c.id, c.session_id, c.space_id, c.fmt, c.dim, c.n_slots, c.data, c.gloss, c.tags, c.symbols, c.created_at,
+                        -bm25(latent_clipboard_fts, 0.0, 1.0, 1.5, 2.0) AS score
+                 FROM latent_clipboard_fts f
+                 JOIN latent_clipboard c ON c.id = f.id
+                 WHERE latent_clipboard_fts MATCH ?1
+                   AND (?2 IS NULL OR c.space_id = ?2)
+                   AND (?3 IS NULL OR c.session_id = ?3)
+                 ORDER BY score DESC, c.created_at DESC
+                 LIMIT ?4",
+            )?;
+            let rows = st.query_map(params![fts_match, space_id, session_id, candidate_cap as i64], |r| {
+                let entry = clipboard_row(r)?;
+                let score: f64 = r.get(11)?;
+                Ok((entry, score as f32))
+            })?;
+            for item in rows {
+                let (entry, score) = item?;
+                bm25_ranked.push((entry.id.clone(), score));
+                by_id.insert(entry.id.clone(), entry);
+            }
+        }
+
+        let mut latent_ranked: Vec<(String, f32)> = Vec::new();
+        if let Some(pq) = prepared_q.as_ref() {
+            let mut st = conn.prepare(
+                "SELECT id, session_id, space_id, fmt, dim, n_slots, data, gloss, tags, symbols, created_at
+                 FROM latent_clipboard
+                 WHERE dim = ?1
+                   AND (?2 IS NULL OR space_id = ?2)
+                   AND (?3 IS NULL OR session_id = ?3)",
+            )?;
+            let rows = st.query_map(params![pq.dim as i64, space_id, session_id], clipboard_row)?;
+            for item in rows {
+                let entry = item?;
+                if let Ok(cos) = pq.max_cosine(&entry.data, entry.dim, entry.n_slots, entry.fmt) {
+                    latent_ranked.push((entry.id.clone(), cos));
+                    by_id.entry(entry.id.clone()).or_insert(entry);
+                }
+            }
+            latent_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            latent_ranked.truncate(candidate_cap);
+        }
+
+        // If neither query channel was supplied, return most recent entries for inspection.
+        if fts_q.is_none() && prepared_q.is_none() {
+            drop(conn);
+            let recent = self.list_clipboard(session_id, space_id, top_k)?;
+            return Ok(recent
+                .into_iter()
+                .map(|e| {
+                    let wire = e.to_wire(include_data);
+                    ClipboardSearchHit {
+                        radix_slot_ids: e.radix_slot_ids(),
+                        id: e.id,
+                        session_id: e.session_id,
+                        space_id: e.space_id,
+                        fmt: e.fmt,
+                        dim: e.dim,
+                        n_slots: e.n_slots,
+                        gloss: e.gloss,
+                        tags: e.tags,
+                        symbols: e.symbols,
+                        bm25_score: None,
+                        latent_cosine: None,
+                        fused_score: 0.0,
+                        data: wire.data,
+                    }
+                })
+                .collect());
+        }
+
+        let fused = fuse_bm25_and_latent(&bm25_ranked, &latent_ranked, bm25_weight, latent_weight, 60.0);
+        let mut hits = Vec::with_capacity(top_k.min(fused.len()));
+        for (id, bm25_score, latent_cosine, fused_score) in fused.into_iter().take(top_k) {
+            if let Some(e) = by_id.get(&id) {
+                let wire = e.to_wire(include_data);
+                hits.push(ClipboardSearchHit {
+                    id: e.id.clone(),
+                    session_id: e.session_id.clone(),
+                    space_id: e.space_id.clone(),
+                    fmt: e.fmt,
+                    dim: e.dim,
+                    n_slots: e.n_slots,
+                    gloss: e.gloss.clone(),
+                    tags: e.tags.clone(),
+                    symbols: e.symbols.clone(),
+                    bm25_score,
+                    latent_cosine,
+                    fused_score,
+                    radix_slot_ids: e.radix_slot_ids(),
+                    data: wire.data,
+                });
+            }
+        }
+        Ok(hits)
+    }
+}
+
+fn clipboard_row(r: &Row<'_>) -> rusqlite::Result<ClipboardEntry> {
+    let fmt_str: String = r.get(3)?;
+    let fmt = ClipboardFormat::parse(&fmt_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(std::io::Error::other(e.to_string())))
+    })?;
+    Ok(ClipboardEntry::new(
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        fmt,
+        r.get::<_, i64>(4)? as usize,
+        r.get::<_, i64>(5)? as usize,
+        r.get(6)?,
+        r.get(7)?,
+        json_column(r, 8)?,
+        json_column(r, 9)?,
+        r.get(10)?,
+    ))
 }

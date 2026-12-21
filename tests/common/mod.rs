@@ -55,6 +55,7 @@ pub struct MockLog {
     pub wsp_versions: Vec<u64>,
     pub restores: usize,
     pub prefix_restores: Vec<usize>,
+    pub ncm_inject_calls: usize,
 }
 
 /// "Model": continues any context with `reply` then `<|im_end|>` (the next token follows the longest
@@ -65,8 +66,11 @@ pub struct MockRunner {
     pub im_end: u32,
     pub wrong_every: usize,
     pub prefix_supported: bool,
+    pub batched_spec_supported: Option<bool>,
+    pub kv_blocks: usize,
     pub max_tokens: usize,
     pub max_seqs: usize,
+    pub ncm_p_halt: Option<f32>,
     pub log: Arc<Mutex<MockLog>>,
     history: Vec<Vec<u32>>,
     snapshots: Vec<Vec<u32>>,
@@ -89,8 +93,11 @@ impl MockRunner {
             im_end,
             wrong_every: 0,
             prefix_supported: true,
+            batched_spec_supported: None,
+            kv_blocks: 1024,
             max_tokens,
             max_seqs,
+            ncm_p_halt: None,
             log: log.clone(),
             history: vec![Vec::new(); max_seqs],
             snapshots: vec![Vec::new(); max_seqs],
@@ -130,6 +137,12 @@ impl MockRunner {
 impl CkptBackend for MockRunner {
     fn save_to_gpu(&mut self, gpu_slot: usize, seq_slot: usize) -> Result<()> {
         self.gpu_ckpts[gpu_slot] = self.history[seq_slot].clone();
+        Ok(())
+    }
+    fn save_prefix_to_gpu(&mut self, gpu_slot: usize, seq_slot: usize, prefix_idx: usize) -> Result<()> {
+        let Some((base, len)) = self.prefix_ranges[seq_slot] else { bail!("missing verify prefix") };
+        ensure!(prefix_idx + 1 < len, "not a proper verify prefix");
+        self.gpu_ckpts[gpu_slot] = self.history[seq_slot][..base + prefix_idx + 1].to_vec();
         Ok(())
     }
     fn demote_gpu_to_cpu(&mut self, gpu_slot: usize, cpu_slot: usize) -> Result<()> {
@@ -174,7 +187,7 @@ impl ModelRunner for MockRunner {
         4096
     }
     fn kv_blocks(&self) -> usize {
-        1024
+        self.kv_blocks
     }
     fn ckpt_capacity(&self) -> (usize, usize) {
         (self.gpu_ckpts.len(), self.cpu_ckpts.len())
@@ -199,6 +212,9 @@ impl ModelRunner for MockRunner {
     }
     fn has_mtp(&self) -> bool {
         true
+    }
+    fn has_ncm(&self) -> bool {
+        self.ncm_p_halt.is_some()
     }
     fn can_snapshot(&self) -> bool {
         true
@@ -232,7 +248,7 @@ impl ModelRunner for MockRunner {
                     // A sequence-aggregating target can depend on later rows
                     // (e.g. CRAM). Non-causal speculative verification must
                     // not sample an earlier row of this multi-token forward.
-                    if !self.prefix_supported && s.all_logits && j + 1 < s.tokens.len() {
+                    if !self.batched_spec_supported.unwrap_or(self.prefix_supported) && s.all_logits && j + 1 < s.tokens.len() {
                         next = (next + 1) % VOCAB as u32;
                     }
                     self.logits.push(self.one_hot(next));
@@ -247,6 +263,32 @@ impl ModelRunner for MockRunner {
         log.max_seqs_in_forward = log.max_seqs_in_forward.max(seqs.len());
         log.loops_seen.push(opts.num_loops);
         Ok(out)
+    }
+    fn forward_soft_ncm(
+        &mut self,
+        seqs: &[StepSeq<'_>],
+        soft: &[Option<&[(u32, f32)]>],
+        ncm_inject: &[bool],
+        opts: &StepOptions,
+    ) -> Result<ForwardOut> {
+        if ncm_inject.iter().any(|&b| b) {
+            self.log.lock().ncm_inject_calls += 1;
+        }
+        self.forward_soft(seqs, soft, opts)
+    }
+    fn process_logits_with_ncm(
+        &mut self,
+        src: LogitsSource,
+        reqs: &[RowRequest<'_>],
+        ncm_slots: &[Option<usize>],
+    ) -> Result<Vec<(RowResult, Option<zinfer::scheduler::batcher::ConfidenceStats>, Option<f32>)>> {
+        let base = self.process_logits_with_confidence(src, reqs)?;
+        let p_halt = self.ncm_p_halt;
+        Ok(base
+            .into_iter()
+            .zip(ncm_slots.iter())
+            .map(|((r, c), s)| (r, c, if s.is_some() { p_halt } else { None }))
+            .collect())
     }
 
     fn process_logits(&mut self, src: LogitsSource, reqs: &[RowRequest<'_>]) -> Result<Vec<RowResult>> {
@@ -348,11 +390,13 @@ impl ModelRunner for MockRunner {
         self.log.lock().restores += 1;
         Ok(())
     }
+    fn can_batched_spec(&self, _opts: &StepOptions) -> bool {
+        self.batched_spec_supported.unwrap_or(self.prefix_supported)
+    }
 
     fn can_restore_prefix(&self, _opts: &StepOptions) -> bool {
         self.prefix_supported
     }
-
     fn restore_prefix(&mut self, slot: usize, accepted_len: usize) -> Result<()> {
         let Some((base, len)) = self.prefix_ranges[slot].take() else { bail!("missing verify prefix") };
         ensure!(accepted_len + 1 < len, "not a proper verify prefix");

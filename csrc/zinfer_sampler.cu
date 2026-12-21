@@ -20,14 +20,15 @@ static __device__ __forceinline__ uint32_t logit_key(float x) {
     return bits ^ ((bits & 0x80000000u) ? 0xffffffffu : 0x80000000u);
 }
 
-static __global__ void token_penalties_kernel(float* logits, int ld, const int32_t* ids,
+static __global__ void token_penalties_kernel(float* logits, int ld, const int32_t* row_ids, const int32_t* ids,
                                                const float* mul, const float* add, int P) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= P) return;
+    const int r = row_ids ? row_ids[blockIdx.y] : static_cast<int>(blockIdx.y);
     const size_t p = static_cast<size_t>(blockIdx.y) * P + j;
     const int id = ids[p];
     if (id < 0) return;
-    float& l = logits[static_cast<size_t>(blockIdx.y) * ld + id];
+    float& l = logits[static_cast<size_t>(r) * ld + id];
     // Sparse, unique token ids: no vocabulary scan and no atomics needed.
     if (l != -CUDART_INF_F) {
         const float m = mul[p];
@@ -35,13 +36,15 @@ static __global__ void token_penalties_kernel(float* logits, int ld, const int32
     }
 }
 
-static __global__ void bitmask_kernel(float* logits, int ld, int V, const uint32_t* mask, int mask_words) {
+static __global__ void bitmask_kernel(float* logits, int ld, const int32_t* row_ids, int V,
+                                      const uint32_t* mask, int mask_words) {
     const int v = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (v >= V) return;
     const uint32_t word = mask[static_cast<size_t>(blockIdx.y) * mask_words + v / 32];
     const uint32_t bits = (word >> (v % 32)) & 15u;
     if (bits == 15u) return;
-    float* row = logits + static_cast<size_t>(blockIdx.y) * ld;
+    const int r = row_ids ? row_ids[blockIdx.y] : static_cast<int>(blockIdx.y);
+    float* row = logits + static_cast<size_t>(r) * ld;
     if (bits == 0 && v + 3 < V && (reinterpret_cast<uintptr_t>(row) & 15u) == 0) {
         reinterpret_cast<float4*>(row)[v / 4] = make_float4(-CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F);
     } else {
@@ -51,7 +54,6 @@ static __global__ void bitmask_kernel(float* logits, int ld, int V, const uint32
         }
     }
 }
-
 static __device__ __forceinline__ unsigned long long warp_max(unsigned long long x) {
     for (int offset = 16; offset > 0; offset >>= 1) {
         const auto other = __shfl_down_sync(0xffffffffu, x, offset);
@@ -96,9 +98,10 @@ static __device__ __forceinline__ unsigned long long local_argmax(const float* r
 constexpr int argmax_tile = 8 * block_size;
 
 template<bool Tiled>
-static __global__ void argmax_kernel(const float* logits, int ld, int V, int32_t* ids, float* vals) {
+static __global__ void argmax_kernel(const float* logits, int ld, const int32_t* row_ids, int V, int32_t* ids, float* vals) {
     const int b = Tiled ? blockIdx.y : blockIdx.x;
-    const float* row = logits + static_cast<size_t>(b) * ld;
+    const int r = row_ids ? row_ids[b] : b;
+    const float* row = logits + static_cast<size_t>(r) * ld;
     const int begin = Tiled ? blockIdx.x * argmax_tile : 0;
     const int end = Tiled ? min(V, begin + argmax_tile) : V;
     const int tid = threadIdx.x;
@@ -132,11 +135,13 @@ static __global__ void argmax_kernel(const float* logits, int ld, int V, int32_t
     }
 }
 
-static __global__ void argmax_values_kernel(const float* logits, int ld, int B, const int32_t* ids, float* vals) {
+static __global__ void argmax_values_kernel(const float* logits, int ld, const int32_t* row_ids, int B, const int32_t* ids, float* vals) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
-    if (b < B) vals[b] = logits[static_cast<size_t>(b) * ld + ids[b]];
+    if (b < B) {
+        const int r = row_ids ? row_ids[b] : b;
+        vals[b] = logits[static_cast<size_t>(r) * ld + ids[b]];
+    }
 }
-
 static __device__ __forceinline__ void histogram_add(int* histogram, uint32_t bin, bool active) {
     const uint32_t active_lanes = __ballot_sync(0xffffffffu, active);
     if (active) {
@@ -169,14 +174,14 @@ static __device__ __forceinline__ int warp_prefix(int x) {
     return x;
 }
 
-static __global__ void topk_kernel(const float* logits, int ld, int V, int k, int32_t* out_ids, float* out_vals) {
+static __global__ void topk_kernel(const float* logits, int ld, const int32_t* row_ids, int V, int k, int32_t* out_ids, float* out_vals) {
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid / 32;
-    const bool aligned = (reinterpret_cast<uintptr_t>(logits + static_cast<size_t>(blockIdx.x) * ld) & 15u) == 0;
-    const float* row = logits + static_cast<size_t>(blockIdx.x) * ld;
+    const int r = row_ids ? row_ids[blockIdx.x] : static_cast<int>(blockIdx.x);
+    const float* row = logits + static_cast<size_t>(r) * ld;
+    const bool aligned = (reinterpret_cast<uintptr_t>(row) & 15u) == 0;
     const int count = min(k, V);
-    // Warp-private histograms avoid inter-warp contention on the high bytes
     // of IEEE-754 keys, which frequently concentrate into very few bins.
     __shared__ int histograms[warp_count][256];
     __shared__ uint32_t prefix;
@@ -408,14 +413,34 @@ static __global__ void sample_topk_kernel(const int32_t* ids, const float* vals,
 // Use raw logits (not the sampling distribution) and max-centered FP32
 // accumulation. DeepConf uses positive mean surprisal over top-20, NOT
 // mean log probability: a larger score is more confident in its convention.
-static __global__ void confidence_kernel(const float* row, int v, int k,
-                                         const float* top, float* out) {
+static __global__ void confidence_batch_kernel(const float* logits, int ld, const int32_t* row_ids,
+                                               int v, int k, const float* top_vals, float* out) {
+    const int b = blockIdx.x;
+    const int r = row_ids ? row_ids[b] : b;
+    const float* row = logits + static_cast<size_t>(r) * ld;
+    const float* top = top_vals + static_cast<size_t>(b) * k;
+    float* dst = out + static_cast<size_t>(b) * 2;
     const float m = top[0];
     float sum = 0.f, exp_sum = 0.f;
-    for (int i = threadIdx.x; i < v; i += block_size) {
-        const float x = row[i] - m;
-        sum += x;
-        exp_sum += expf(x);
+    if ((reinterpret_cast<uintptr_t>(row) & 15u) == 0) {
+        const int v4 = v & ~3;
+        for (int i = 4 * threadIdx.x; i < v4; i += 4 * block_size) {
+            const float4 q = reinterpret_cast<const float4*>(row)[i / 4];
+            const float x0 = q.x - m, x1 = q.y - m, x2 = q.z - m, x3 = q.w - m;
+            sum += (x0 + x1) + (x2 + x3);
+            exp_sum += (expf(x0) + expf(x1)) + (expf(x2) + expf(x3));
+        }
+        for (int i = v4 + threadIdx.x; i < v; i += block_size) {
+            const float x = row[i] - m;
+            sum += x;
+            exp_sum += expf(x);
+        }
+    } else {
+        for (int i = threadIdx.x; i < v; i += block_size) {
+            const float x = row[i] - m;
+            sum += x;
+            exp_sum += expf(x);
+        }
     }
     for (int delta = 16; delta; delta >>= 1) {
         sum += __shfl_down_sync(0xffffffffu, sum, delta);
@@ -436,60 +461,84 @@ static __global__ void confidence_kernel(const float* row, int v, int k,
             float top_sum = 0.f;
             for (int j = 0; j < k; ++j) top_sum += top[j] - m;
             const float lse = logf(exp_sum);
-            out[0] = lse - sum / v - logf(float(v)); // KL(U||p)
-            out[1] = lse - top_sum / k;             // -mean(log p_top20)
+            dst[0] = lse - sum / v - logf(float(v)); // KL(U||p)
+            dst[1] = lse - top_sum / k;              // -mean(log p_top20)
         }
     }
 }
 
 } // namespace
 
+int zf_apply_token_penalties_indexed(float* logits, int ld, const int32_t* row_ids, int B, const int32_t* ids,
+                                     const float* mul, const float* add, int P, cudaStream_t stream) {
+    if (B <= 0 || P <= 0) return 0;
+    token_penalties_kernel<<<dim3((P + block_size - 1) / block_size, B), block_size, 0, stream>>>(logits, ld, row_ids, ids, mul, add, P);
+    return cudaGetLastError();
+}
+
 int zf_apply_token_penalties(float* logits, int ld, int B, const int32_t* ids, const float* mul, const float* add, int P,
                              cudaStream_t stream) {
-    if (B <= 0 || P <= 0) return 0;
-    token_penalties_kernel<<<dim3((P + block_size - 1) / block_size, B), block_size, 0, stream>>>(logits, ld, ids, mul, add, P);
+    return zf_apply_token_penalties_indexed(logits, ld, nullptr, B, ids, mul, add, P, stream);
+}
+
+int zf_apply_bitmask_indexed(float* logits, int ld, const int32_t* row_ids, int B, int V, const uint32_t* mask,
+                             int mask_words, cudaStream_t stream) {
+    if (B <= 0 || V <= 0) return 0;
+    bitmask_kernel<<<dim3((V + 4 * block_size - 1) / (4 * block_size), B), block_size, 0, stream>>>(logits, ld, row_ids, V, mask, mask_words);
     return cudaGetLastError();
 }
 
 int zf_apply_bitmask(float* logits, int ld, int B, int V, const uint32_t* mask, int mask_words, cudaStream_t stream) {
-    if (B <= 0 || V <= 0) return 0;
-    bitmask_kernel<<<dim3((V + 4 * block_size - 1) / (4 * block_size), B), block_size, 0, stream>>>(logits, ld, V, mask, mask_words);
-    return cudaGetLastError();
+    return zf_apply_bitmask_indexed(logits, ld, nullptr, B, V, mask, mask_words, stream);
 }
 
-int zf_argmax(const float* logits, int ld, int B, int V, int32_t* out_id, float* out_val, cudaStream_t stream) {
+int zf_argmax_indexed(const float* logits, int ld, const int32_t* row_ids, int B, int V, int32_t* out_id, float* out_val, cudaStream_t stream) {
     if (B <= 0 || V <= 0) return 0;
     if (V >= 32768 && B < 64) {
         // A single CTA per large row leaves almost the whole GPU idle at
         // decode batch sizes. Tile across SMs without allocating a workspace.
         const cudaError_t init = cudaMemsetAsync(out_id, 0, static_cast<size_t>(B) * sizeof(int32_t), stream);
         if (init != cudaSuccess) return init;
-        argmax_kernel<true><<<dim3((V - 1) / argmax_tile + 1, B), block_size, 0, stream>>>(logits, ld, V, out_id, out_val);
+        argmax_kernel<true><<<dim3((V - 1) / argmax_tile + 1, B), block_size, 0, stream>>>(logits, ld, row_ids, V, out_id, out_val);
         const cudaError_t status = cudaGetLastError();
         if (status != cudaSuccess || !out_val) return status;
-        argmax_values_kernel<<<(B + 31) / 32, 32, 0, stream>>>(logits, ld, B, out_id, out_val);
+        argmax_values_kernel<<<(B + 31) / 32, 32, 0, stream>>>(logits, ld, row_ids, B, out_id, out_val);
     } else {
-        argmax_kernel<false><<<B, block_size, 0, stream>>>(logits, ld, V, out_id, out_val);
+        argmax_kernel<false><<<B, block_size, 0, stream>>>(logits, ld, row_ids, V, out_id, out_val);
     }
     return cudaGetLastError();
 }
 
-int zf_topk(const float* logits, int ld, int B, int V, int k, int32_t* out_ids, float* out_vals, cudaStream_t stream) {
-    if (B <= 0 || V <= 0 || k <= 0) return 0;
-    if (k == 1) return zf_argmax(logits, ld, B, V, out_ids, out_vals, stream);
-    topk_kernel<<<B, block_size, 0, stream>>>(logits, ld, V, k, out_ids, out_vals);
-    return cudaGetLastError();
+int zf_argmax(const float* logits, int ld, int B, int V, int32_t* out_id, float* out_val, cudaStream_t stream) {
+    return zf_argmax_indexed(logits, ld, nullptr, B, V, out_id, out_val, stream);
 }
-int zf_confidence(const float* logits, int V, int32_t* top_ids, float* top_vals,
-                  float* out, cudaStream_t stream) {
-    if (V <= 0) return cudaErrorInvalidValue;
-    const int k = min(V, 20);
-    const int status = zf_topk(logits, V, 1, V, k, top_ids, top_vals, stream);
-    if (status != cudaSuccess) return status;
-    confidence_kernel<<<1, block_size, 0, stream>>>(logits, V, k, top_vals, out);
+
+int zf_topk_indexed(const float* logits, int ld, const int32_t* row_ids, int B, int V, int k, int32_t* out_ids, float* out_vals, cudaStream_t stream) {
+    if (B <= 0 || V <= 0 || k <= 0) return 0;
+    if (k == 1) return zf_argmax_indexed(logits, ld, row_ids, B, V, out_ids, out_vals, stream);
+    topk_kernel<<<B, block_size, 0, stream>>>(logits, ld, row_ids, V, k, out_ids, out_vals);
     return cudaGetLastError();
 }
 
+int zf_topk(const float* logits, int ld, int B, int V, int k, int32_t* out_ids, float* out_vals, cudaStream_t stream) {
+    return zf_topk_indexed(logits, ld, nullptr, B, V, k, out_ids, out_vals, stream);
+}
+
+int zf_confidence_batch(const float* logits, int ld, const int32_t* row_ids, int B, int V, int32_t* top_ids,
+                        float* top_vals, float* out, cudaStream_t stream) {
+    if (B <= 0) return 0;
+    if (V <= 0) return cudaErrorInvalidValue;
+    const int k = min(V, 20);
+    const int status = zf_topk_indexed(logits, ld, row_ids, B, V, k, top_ids, top_vals, stream);
+    if (status != cudaSuccess) return status;
+    confidence_batch_kernel<<<B, block_size, 0, stream>>>(logits, ld, row_ids, V, k, top_vals, out);
+    return cudaGetLastError();
+}
+
+int zf_confidence(const float* logits, int V, int32_t* top_ids, float* top_vals,
+                  float* out, cudaStream_t stream) {
+    return zf_confidence_batch(logits, V, nullptr, 1, V, top_ids, top_vals, out, stream);
+}
 
 int zf_sample_topk(const int32_t* ids, const float* vals, int B, int k, const float* temperature, const float* top_p,
                    const float* min_p, const int32_t* top_k, const float* uniform, int32_t* out_token, cudaStream_t stream) {

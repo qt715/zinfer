@@ -378,6 +378,127 @@ template<int N, bool Fixed> static __global__ void descent(const float* ctx, con
         }
     }
 }
+// Damped Potts CRAM free-energy solver with Hoover monotonic early-stop.
+// Minimizes F(s) = -0.5 s^T K_eff s - bias^T s + sum s log(max(s, 1e-12)) via
+// u_{k+1} = (1 - eta) * u_k + eta * (K_eff @ s_k + bias) with optional half-step backtrack.
+template<int N> static __global__ void descent_potts(const float* ctx, const float* obs_w, const float* obs_b, const float* stat,
+                                                     const float* K, const float* proto, int M, int C, int D,
+                                                     int steps, float eta, int damped_potts, int hoover_early_stop,
+                                                     int monotonic_accept, float eps_de, float tau_s,
+                                                     float* vecs, float* energy, float* s_star_out, int32_t* steps_used_out) {
+    extern __shared__ __align__(16) float sm[];
+    const int MC = M * C, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    float* bias = sm;
+    float* u = bias + MC;
+    float* p = u + MC;
+    float* kp = p + MC;
+    float* u_cand = kp + MC;
+    float* p_cand = u_cand + MC;
+    float* kp_cand = p_cand + MC;
+
+    ctx += (size_t)blockIdx.x * M * D;
+    if (vecs) vecs += (size_t)blockIdx.x * M * D;
+    for (int j = warp; j < MC; j += Warps) {
+        const float* row = ctx + (size_t)(j / C) * D;
+        const float* w = obs_w + (size_t)(j % C) * D;
+        const float v = warp_sum(dot_part<N>(row, w, D, lane, 32));
+        if (!lane) u[j] = bias[j] = v + obs_b[j % C] + stat[j];
+    }
+    __syncthreads();
+    slot_probs(u, p, M, C);
+
+    auto eval_obj = [&](const float* probs, float* kp_buf) -> float {
+        for (int j = warp; j < MC; j += Warps) {
+            const float v = warp_sum(dot_part<1>(K + (size_t)j * MC, probs, MC, lane, 32));
+            if (!lane) kp_buf[j] = v;
+        }
+        __syncthreads();
+        float e = 0.0f;
+        for (int j = threadIdx.x; j < MC; j += Threads) {
+            const float pj = probs[j];
+            e += -0.5f * pj * kp_buf[j] - pj * bias[j];
+            if (damped_potts != 0) e += pj * logf(fmaxf(pj, 1e-12f));
+        }
+        return reduce(e);
+    };
+
+    float obj_curr = eval_obj(p, kp);
+    int steps_used = 0;
+    const float one_minus_eta = 1.0f - eta;
+    const float eta_bt = 0.5f * eta;
+    const float one_minus_eta_bt = 1.0f - eta_bt;
+    const float de_thresh = -(eps_de * (float)M);
+
+    for (int st = 0; st < steps; ++st) {
+        for (int j = threadIdx.x; j < MC; j += Threads) {
+            const float neg_grad = kp[j] + bias[j];
+            u_cand[j] = (damped_potts != 0) ? (one_minus_eta * u[j] + eta * neg_grad) : (u[j] + eta * neg_grad);
+        }
+        __syncthreads();
+        slot_probs(u_cand, p_cand, M, C);
+        float obj_cand = eval_obj(p_cand, kp_cand);
+
+        bool accepted = true;
+        if (monotonic_accept != 0) {
+            bool improved = (obj_cand <= obj_curr);
+            if (!improved) {
+                for (int j = threadIdx.x; j < MC; j += Threads) {
+                    const float neg_grad = kp[j] + bias[j];
+                    u_cand[j] = (damped_potts != 0) ? (one_minus_eta_bt * u[j] + eta_bt * neg_grad) : (u[j] + eta_bt * neg_grad);
+                }
+                __syncthreads();
+                slot_probs(u_cand, p_cand, M, C);
+                obj_cand = eval_obj(p_cand, kp_cand);
+                improved = (obj_cand <= obj_curr);
+            }
+            accepted = improved;
+        }
+
+        const float de = obj_cand - obj_curr;
+        float linf = 0.0f;
+        if (hoover_early_stop != 0) {
+            float d_loc = 0.0f;
+            for (int j = threadIdx.x; j < MC; j += Threads) d_loc = fmaxf(d_loc, fabsf(p_cand[j] - p[j]));
+            linf = reduce<true>(d_loc);
+        }
+
+        if (accepted) {
+            for (int j = threadIdx.x; j < MC; j += Threads) {
+                u[j] = u_cand[j];
+                p[j] = p_cand[j];
+                kp[j] = kp_cand[j];
+            }
+            __syncthreads();
+            obj_curr = obj_cand;
+        }
+        steps_used += 1;
+
+        if (hoover_early_stop != 0) {
+            if (!accepted || (de > de_thresh) || (linf < tau_s)) break;
+        }
+    }
+
+    if (!threadIdx.x) {
+        if (energy) energy[blockIdx.x] = (damped_potts != 0) ? (obj_curr / (float)M) : obj_curr;
+        if (steps_used_out) steps_used_out[blockIdx.x] = steps_used;
+    }
+    if (s_star_out) {
+        for (int j = threadIdx.x; j < MC; j += Threads) s_star_out[(size_t)blockIdx.x * MC + j] = p[j];
+    }
+    if (vecs && proto) {
+        for (int i = N * threadIdx.x; i < M * D; i += N * Threads) {
+            const int m = i / D, d = i % D;
+            Pack<N> sum{};
+            for (int c = 0; c < C; ++c) {
+                const auto v = load<N>(proto + ((size_t)m * C + c) * D + d);
+                const float prob = p[m * C + c];
+                #pragma unroll
+                for (int k = 0; k < N; ++k) sum.v[k] += prob * v.v[k];
+            }
+            store<N>(vecs + i, sum);
+        }
+    }
+}
 template<int N> static __global__ void readout(const float* h, const float* vecs, const int32_t* seq, int M, int D, float* ctx) {
     extern __shared__ float p[];
     const int t = blockIdx.x, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
@@ -768,6 +889,18 @@ int zf_cram_descent(const float* slot_ctx, const float* obs_w, const float* obs_
         descent<1, false><<<B, Threads, sh, stream>>>(slot_ctx, obs_w, obs_b, Bstat, K_eff, proto, M, C, D, steps, step_size, slot_vecs, energy);
     return cudaGetLastError();
 }
+int zf_cram_descent_potts(const float* slot_ctx, const float* obs_w, const float* obs_b, const float* Bstat, const float* K_eff,
+                          const float* proto, int B, int M, int C, int D, int steps, float eta,
+                          int damped_potts, int hoover_early_stop, int monotonic_accept, float eps_de, float tau_s,
+                          float* slot_vecs, float* energy, float* s_star_out, int32_t* steps_used_out,
+                          cudaStream_t stream) {
+    if (!B || !M || !C || !D) return 0;
+    const bool vec = vector_ok(D, slot_ctx, obs_w, proto ? proto : slot_ctx, slot_vecs ? slot_vecs : slot_ctx);
+    const size_t sh = 7 * M * C * sizeof(float);
+    VEC_LAUNCH(vec, descent_potts, B, sh, slot_ctx, obs_w, obs_b, Bstat, K_eff, proto, M, C, D, steps, eta,
+               damped_potts, hoover_early_stop, monotonic_accept, eps_de, tau_s, slot_vecs, energy, s_star_out, steps_used_out);
+    return cudaGetLastError();
+}
 int zf_cram_readout(const float* h, const float* slot_vecs, const int32_t* token_seq, int T, int M, int D, float* ctx, cudaStream_t stream) {
     if (!T || !M || !D) return 0;
     VEC_LAUNCH(vector_ok(D, h, slot_vecs, ctx), readout, T, M * sizeof(float), h, slot_vecs, token_seq, M, D, ctx);
@@ -903,6 +1036,23 @@ __global__ static void workspace_syndrome(const float* x, int hc, int d, float* 
     const float sum = reduce(ss);
     if (threadIdx.x == 0) out[blockIdx.x] = float(hc) - sum / float(hc);
 }
+__global__ static void workspace_entropy_probe(const float* x, const float* w, float b,
+                                               int hc, int d, float* out) {
+    x += blockIdx.x * hc * d;
+    const float inv_hc = 1.f / float(hc);
+    float ss = 0.f;
+    float dot = 0.f;
+    for (int i = threadIdx.x; i < d; i += Threads) {
+        float m = 0.f;
+        for (int a = 0; a < hc; ++a) m += x[a*d + i];
+        m *= inv_hc;
+        ss += m * m;
+        dot += m * w[i];
+    }
+    const float rms = sqrtf(reduce(ss) / float(d)) + 1e-6f;
+    const float z = fminf(fmaxf(reduce(dot) / rms + b, 0.f), 5.f);
+    if (threadIdx.x == 0) out[blockIdx.x] = expm1f(z);
+}
 __global__ static void workspace_select(float* out, const float* early, const float* syndrome,
                                        float tau, int width) {
     const int t = blockIdx.x;
@@ -950,6 +1100,13 @@ int zf_workspace_finish(float* out, const float* x, const float* norm_prev, cons
 int zf_workspace_syndrome(const float* x, int t, int hc, int d, float* out, cudaStream_t stream) {
     if (hc != 4) return cudaErrorInvalidValue;
     workspace_syndrome<<<t, Threads, 0, stream>>>(x, hc, d, out);
+    return cudaGetLastError();
+}
+int zf_workspace_entropy_probe(const float* x, const float* w, float b, int t, int hc, int d,
+                               float* out, cudaStream_t stream) {
+    if (!t) return 0;
+    if (hc <= 0 || d <= 0) return cudaErrorInvalidValue;
+    workspace_entropy_probe<<<t, Threads, 0, stream>>>(x, w, b, hc, d, out);
     return cudaGetLastError();
 }
 int zf_workspace_select(float* out, const float* early, const float* syndrome, float tau,

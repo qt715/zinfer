@@ -7,9 +7,12 @@
 //! A `csrc/zinfer_w4_moe.cu`, B `csrc/zinfer_deltanet.cu`, C `csrc/zinfer_attn_qsa.cu`,
 //! D `csrc/zinfer_loop_cram.cu` + `src/model/engine.rs`,
 //! E `src/scheduler/` + `src/sampling/` + `src/model/ple.rs` (+ `csrc/zinfer_sampler.cu`).
+#![recursion_limit = "256"]
 
+pub mod capi;
 pub mod cuda;
 pub mod model;
+pub mod plugin;
 pub mod sampling;
 pub mod scheduler;
 pub mod server;

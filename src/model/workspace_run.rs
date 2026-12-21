@@ -25,12 +25,13 @@ impl Engine {
         let ib = ZF_KV_BLOCK / a.indexer_compress_ratio * unsafe { ffi::zf_idx_pool_row_bytes(a.indexer_head_dim as i32) };
         let mut offset = 0;
         let mut journals = Vec::with_capacity(lp.core_len());
+        let mut copies = Vec::new();
         for layer in lp.core_start..lp.core_end {
             let mut spans = Vec::new();
             let mut push = |persistent: *mut u8, scratch: *mut u8, bytes: usize| -> Result<()> {
                 ensure!(offset + bytes <= ws.pre.bytes(), "workspace cache scratch overflow");
                 spans.push(WorkspaceSpan { scratch, bytes, offset });
-                unsafe { self.stream.d2d(ws.pre.at::<u8>(offset).cast(), persistent.cast(), bytes)? };
+                copies.push((ws.pre.at::<u8>(offset).cast(), persistent.cast_const().cast(), bytes));
                 offset += bytes;
                 Ok(())
             };
@@ -61,14 +62,17 @@ impl Engine {
             }
             journals.push(spans);
         }
+        unsafe { self.stream.d2d_batch(&copies)? };
         Ok(journals)
     }
 
     fn workspace_layer(&self, f: &Fwd, layer: usize, res: *mut f32, spans: &[WorkspaceSpan]) -> Result<()> {
         let ws = self.workspace.as_ref().unwrap();
-        for span in spans {
-            unsafe { self.stream.d2d(span.scratch.cast(), ws.pre.at::<u8>(span.offset).cast(), span.bytes)? };
-        }
+        let copies: Vec<_> = spans
+            .iter()
+            .map(|span| (span.scratch.cast(), ws.pre.at::<u8>(span.offset).cast_const().cast(), span.bytes))
+            .collect();
+        unsafe { self.stream.d2d_batch(&copies)? };
         self.layer(&self.w.layers[layer], res, f, self.slots.gdn_slot(layer, 0),
             self.slots.kv_slot(layer), KvRoundMode::WorkspacePreview, (ptr::null(), ptr::null()))
     }
@@ -89,12 +93,18 @@ impl Engine {
             self.layer(lw, res, f, self.slots.gdn_slot(layer, 0), self.slots.kv_slot(layer), KvRoundMode::Commit, null_gates)?;
             self.overrefusal(res, layer, t)
         };
-        k!(zf_embed(self.w.embed.as_ptr(), f.tokens, t as i32, d as i32, hc as i32, res, st));
+        self.embed_input(f, hc, res)?;
+        if f.ncm_active {
+            if let Some(ncm) = &self.ncm {
+                ncm.inject_latent(res, f.token_slot, f.t, hc, &self.stream, &self.blas)?;
+            }
+        }
         for layer in 0..lp.core_start { base_layer(layer)?; }
         self.copy_res(ws.anchor.as_ptr(), res, t)?;
         let journal = self.workspace_journal(seqs)?;
         for layer in lp.core_start..lp.core_end { base_layer(layer)?; }
-        let adaptive = opts.halt_mode == HaltMode::Syndrome;
+        let use_entropy_probe = opts.halt_mode == HaltMode::EntropyProbe;
+        let adaptive = opts.halt_mode == HaltMode::Syndrome || use_entropy_probe;
         let mut passes = vec![total; t];
         let mut prev = ws.p0.as_ptr::<f32>();
         let mut executed = 1;
@@ -104,7 +114,11 @@ impl Engine {
         for p in 1..total {
             let (syn, tau) = if p == 1 { (&ws.syndrome0,opts.tau_p1) } else { (&ws.syndrome1,opts.tau_p2) };
             if adaptive {
-                k!(zf_workspace_syndrome(res, t as i32, hc as i32, d as i32, syn.as_ptr(), st));
+                if use_entropy_probe {
+                    w.entropy_probe(a, &self.stream, res, t, syn.as_ptr())?;
+                } else {
+                    k!(zf_workspace_syndrome(res, t as i32, hc as i32, d as i32, syn.as_ptr(), st));
+                }
                 unsafe { self.stream.d2h(ws.host.as_ptr().cast(), syn.ptr(), t*4)? };
                 self.stream.synchronize()?;
                 for (i, &s) in ws.host.as_slice()[..t].iter().enumerate() {

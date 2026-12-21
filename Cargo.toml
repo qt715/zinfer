@@ -29,6 +29,7 @@ build = "build.rs"
 [lib]
 name = "zinfer"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "zinfer"

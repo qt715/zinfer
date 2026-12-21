@@ -38,6 +38,25 @@ class ExportTest(unittest.TestCase):
         for name in ("embed_tokens", "lm_head", "mtp.layer.mlp.experts.gate_up"):
             self.assertEqual(weight_kind(name, (512, 2048), "duorate_w4_hq"), "BF16")
 
+    def test_w2g128_and_four_tier_recipes(self):
+        rng = np.random.default_rng(77)
+        w = rng.normal(size=(32, 256)).astype(np.float32)
+        packed, scales = quantize(w, "F32", "I8")
+        self.assertEqual(packed.dtype, np.int8)
+        self.assertEqual(packed.shape, (32, 64))
+        raw = packed.view(np.uint8)
+        u = np.stack([(raw >> 0) & 3, (raw >> 2) & 3, (raw >> 4) & 3, (raw >> 6) & 3], axis=-1).reshape(32, 256)
+        dq = (u.astype(np.float32) * 2.0 - 3.0).reshape(32, 2, 128) * scales.astype(np.float32)[..., None]
+        sqnr = 10.0 * np.log10(np.sum(w ** 2) / np.sum((w - dq.reshape(32, 256)) ** 2))
+        self.assertGreater(sqnr, 8.8)
+
+        self.assertEqual(weight_kind("embed_tokens", (248320, 2048), "duorate_12gb"), "U8")
+        self.assertEqual(weight_kind("lm_head", (248320, 2048), "duorate_12gb"), "U8")
+        self.assertEqual(weight_kind("embed_tokens", (248320, 2048), "duorate_16gb"), "U8")
+        self.assertEqual(weight_kind("lm_head", (248320, 2048), "duorate_16gb"), "BF16")
+        self.assertEqual(weight_kind("embed_tokens", (248320, 2048), "duorate_24gb"), "BF16")
+        self.assertEqual(weight_kind("layers.14.mlp.experts.down", (256, 2048, 512), "duorate_12gb", rco_bits={"layers.14.mlp.experts.down": 3}), "U32")
+
     def test_reuse_engram(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

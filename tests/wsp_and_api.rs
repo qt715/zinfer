@@ -297,9 +297,10 @@ mod http {
             default_spec: SpecMode::Off,
             tau_p1: zinfer::model::workspace::TAU_P1,
             tau_p2: zinfer::model::workspace::TAU_P2,
+            ..ServerConfig::default()
         };
         let store = Arc::new(Store::in_memory().unwrap());
-        (server::app_state(cfg, batcher, tok, None, Some(store), wsp, 248_044), log)
+        (server::app_state(cfg, batcher, tok, None, Some(store), wsp, None, 248_044), log)
     }
 
     async fn call(st: &Arc<AppState>, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
@@ -447,5 +448,949 @@ mod http {
         assert_eq!(v["entries"][0]["title"], "CUDA graphs");
         let (s, _) = call_json(&st, "POST", "/v1/playbook", Some(json!({"title": "x"}))).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn parse_and_render_preserve_parameter_order_and_raw_json_content() {
+        let raw = "<tool_call>\n<function=write>\n<parameter=path>\npackage.json\n</parameter>\n<parameter=content>\n{\n  \"name\": \"app\",\n  \"private\": true\n}\n</parameter>\n<parameter=i>\nWriting package.json\n</parameter>\n</function>\n</tool_call>";
+        let (plain, calls) = zinfer::server::openai::parse_qwen_tool_calls(raw);
+        assert!(plain.is_empty());
+        assert_eq!(calls.len(), 1);
+        let msg = json!({
+            "role": "assistant",
+            "reasoning_content": "Plan",
+            "content": "",
+            "tool_calls": [calls[0].to_json()],
+        });
+        let prep = zinfer::server::openai::extract_multimodal_messages(&[msg]);
+        let opts = zinfer::server::chat_template::TemplateOptions { enable_thinking: Some(true), ..Default::default() };
+        let rendered = zinfer::server::chat_template::render(&prep.messages, None, &opts).unwrap();
+        let p_path = rendered.find("<parameter=path>").unwrap();
+        let p_cont = rendered.find("<parameter=content>").unwrap();
+        let p_i = rendered.find("<parameter=i>").unwrap();
+        assert!(p_path < p_cont && p_cont < p_i, "parameter order mutated: {rendered}");
+        assert!(rendered.contains("{\n  \"name\": \"app\",\n  \"private\": true\n}"), "JSON content minified: {rendered}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ncm_learned_halt_closes_think_and_reports_metrics() {
+        let tok = common::tokenizer();
+        let im_end = tok.token_to_id("<|im_end|>").unwrap();
+        let think_reply = "Let us carefully analyze every step of the problem in detail before giving an answer.";
+        let (mut runner, log) = MockRunner::new(&common::encode(think_reply), im_end, 256, 4);
+        runner.ncm_p_halt = Some(0.92);
+        let specials = SpecialTokenIds::from_tokenizer(&tok);
+        let stops = server::stop_token_ids(&tok, 248_044);
+        let batcher = BatcherHandle::spawn(
+            move || Ok(runner),
+            BatcherConfig { prefill_chunk: 128, seed: Some(7) },
+            tok.clone(),
+            specials,
+            stops,
+            None,
+        )
+        .unwrap();
+        let cfg = ServerConfig {
+            model_name: "hua-35b".into(),
+            max_ctx: 4096,
+            default_loops: 1,
+            max_loops: 3,
+            default_halt: HaltMode::Off,
+            default_spec: SpecMode::Mtp,
+            tau_p1: zinfer::model::workspace::TAU_P1,
+            tau_p2: zinfer::model::workspace::TAU_P2,
+            ..ServerConfig::default()
+        };
+        let st = server::app_state(cfg, batcher, tok, None, None, None, None, 248_044);
+        let body = json!({
+            "model": "hua-35b",
+            "messages": [{"role": "user", "content": "Solve 2+2"}],
+            "temperature": 0.0,
+            "max_tokens": 32,
+            "ncm_enabled": true,
+            "ncm_halt_thresh": 0.75,
+            "ncm_min_think_tokens": 4,
+            "chat_template_kwargs": {"enable_thinking": true}
+        });
+        let (s, v) = call_json(&st, "POST", "/v1/chat/completions", Some(body)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let m = &v["zinfer_metrics"];
+        assert_eq!(m["ncm_halted"], true, "expected learned NCM halt: {m}");
+        assert_eq!(m["soft_cold_stopped"], false, "soft_cold_stop should be suppressed when NCM halting is active: {m}");
+        assert!(m["ncm_steps"].as_u64().unwrap() >= 4, "expected >=4 NCM steps: {m}");
+        assert_eq!(m["ncm_inject_steps"], m["ncm_steps"], "default drift_thresh=0.0 should inject every NCM step: {m}");
+        assert!((m["ncm_last_p_halt"].as_f64().unwrap() - 0.92).abs() < 1e-4, "unexpected ncm_last_p_halt: {m}");
+        let inject_calls = log.lock().ncm_inject_calls;
+        assert!(
+            inject_calls >= 1 && inject_calls < m["ncm_inject_steps"].as_u64().unwrap() as usize,
+            "expected MTP-batched forward_soft_ncm calls (1 <= {inject_calls} < ncm_inject_steps={})",
+            m["ncm_inject_steps"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ncm_conv_var_gates_halt_and_drift_gates_injection_with_metrics() {
+        use anyhow::Result;
+        use zinfer::scheduler::batcher::{
+            ConfidenceStats, ForwardOut, LogitsSource, ModelRunner, MtpSeq, NcmStepTelemetry,
+            RowRequest, RowResult, StepOptions, StepSeq,
+        };
+        use zinfer::scheduler::pool::PoolBackend;
+        use zinfer::scheduler::radix::CkptBackend;
+
+        struct TelemetryMock {
+            inner: MockRunner,
+            schedule: Vec<NcmStepTelemetry>,
+            step: usize,
+        }
+        impl CkptBackend for TelemetryMock {
+            fn save_to_gpu(&mut self, gpu_slot: usize, seq_slot: usize) -> Result<()> { self.inner.save_to_gpu(gpu_slot, seq_slot) }
+            fn save_prefix_to_gpu(&mut self, gpu_slot: usize, seq_slot: usize, prefix_idx: usize) -> Result<()> { self.inner.save_prefix_to_gpu(gpu_slot, seq_slot, prefix_idx) }
+            fn demote_gpu_to_cpu(&mut self, gpu_slot: usize, cpu_slot: usize) -> Result<()> { self.inner.demote_gpu_to_cpu(gpu_slot, cpu_slot) }
+            fn restore_from_gpu(&mut self, gpu_slot: usize, seq_slot: usize) -> Result<()> { self.inner.restore_from_gpu(gpu_slot, seq_slot) }
+            fn restore_from_cpu(&mut self, cpu_slot: usize, seq_slot: usize) -> Result<()> { self.inner.restore_from_cpu(cpu_slot, seq_slot) }
+            fn promote_from_seq(&mut self, seq_slot: usize, gpu_slot: usize) -> Result<()> { self.inner.promote_from_seq(seq_slot, gpu_slot) }
+        }
+        impl PoolBackend for TelemetryMock {
+            fn set_block_table(&mut self, slot: usize, start: usize, blocks: &[u32]) -> Result<()> { self.inner.set_block_table(slot, start, blocks) }
+            fn zero_recurrent(&mut self, slot: usize) -> Result<()> { self.inner.zero_recurrent(slot) }
+        }
+        impl ModelRunner for TelemetryMock {
+            fn max_seqs(&self) -> usize { self.inner.max_seqs() }
+            fn max_seq_len(&self) -> usize { self.inner.max_seq_len() }
+            fn kv_blocks(&self) -> usize { self.inner.kv_blocks() }
+            fn ckpt_capacity(&self) -> (usize, usize) { self.inner.ckpt_capacity() }
+            fn vocab_size(&self) -> usize { self.inner.vocab_size() }
+            fn eos_token_id(&self) -> u32 { self.inner.eos_token_id() }
+            fn max_tokens_per_step(&self) -> usize { self.inner.max_tokens_per_step() }
+            fn max_logit_rows(&self) -> usize { self.inner.max_logit_rows() }
+            fn max_loops(&self) -> usize { self.inner.max_loops() }
+            fn default_loops(&self) -> usize { self.inner.default_loops() }
+            fn has_mtp(&self) -> bool { self.inner.has_mtp() }
+            fn has_ncm(&self) -> bool { true }
+            fn can_snapshot(&self) -> bool { self.inner.can_snapshot() }
+            fn forward(&mut self, seqs: &[StepSeq<'_>], opts: &StepOptions) -> Result<ForwardOut> { self.inner.forward(seqs, opts) }
+            fn forward_soft(&mut self, seqs: &[StepSeq<'_>], soft: &[Option<&[(u32, f32)]>], opts: &StepOptions) -> Result<ForwardOut> {
+                self.inner.forward_soft(seqs, soft, opts)
+            }
+            fn forward_soft_ncm(
+                &mut self,
+                seqs: &[StepSeq<'_>],
+                soft: &[Option<&[(u32, f32)]>],
+                ncm_inject: &[bool],
+                opts: &StepOptions,
+            ) -> Result<ForwardOut> {
+                self.inner.forward_soft_ncm(seqs, soft, ncm_inject, opts)
+            }
+            fn process_logits(&mut self, src: LogitsSource, reqs: &[RowRequest<'_>]) -> Result<Vec<RowResult>> {
+                self.inner.process_logits(src, reqs)
+            }
+            fn process_logits_with_ncm_telemetry(
+                &mut self,
+                src: LogitsSource,
+                reqs: &[RowRequest<'_>],
+                ncm_slots: &[Option<usize>],
+            ) -> Result<Vec<(RowResult, Option<ConfidenceStats>, Option<NcmStepTelemetry>)>> {
+                let base = self.inner.process_logits_with_confidence(src, reqs)?;
+                let mut out = Vec::with_capacity(base.len());
+                for ((r, c), slot_opt) in base.into_iter().zip(ncm_slots.iter()) {
+                    let t = if slot_opt.is_some() {
+                        let idx = self.step.min(self.schedule.len() - 1);
+                        self.step += 1;
+                        Some(self.schedule[idx])
+                    } else {
+                        None
+                    };
+                    out.push((r, c, t));
+                }
+                Ok(out)
+            }
+            fn mtp_extend(&mut self, seqs: &[MtpSeq<'_>]) -> Result<()> { self.inner.mtp_extend(seqs) }
+            fn mtp_step(&mut self, slots: &[usize], tokens: &[u32], positions: &[usize]) -> Result<()> { self.inner.mtp_step(slots, tokens, positions) }
+            fn snapshot(&mut self, slot: usize) -> Result<()> { self.inner.snapshot(slot) }
+            fn restore(&mut self, slot: usize) -> Result<()> { self.inner.restore(slot) }
+            fn apply_wsp(&mut self, state: &WspState) -> Result<()> { self.inner.apply_wsp(state) }
+            fn info(&self) -> Value { self.inner.info() }
+        }
+
+        let tok = common::tokenizer();
+        let im_end = tok.token_to_id("<|im_end|>").unwrap();
+        let think_reply = "Let us carefully analyze every step of the problem in detail before giving an answer.";
+        let think_ids = common::encode(think_reply);
+        let period_pos = think_ids.iter().position(|&id| tok.decode(&[id], false).is_ok_and(|s| s.contains('.'))).unwrap();
+        assert!(period_pos >= 8, "expected sentence boundary after >=8 tokens, got {period_pos}");
+        let (inner, log) = MockRunner::new(&think_ids, im_end, 256, 4);
+        // With ncm_halt_thresh=0.75, ncm_min_think_tokens=2, ncm_conv_var_thresh=0.20, ncm_drift_inject_thresh=0.30,
+        // and >=8-token streak hysteresis + clean sentence boundary:
+        // - steps 0..period_pos: p_halt=0.95 builds streak >= 8, but conv_var > 0.20 BLOCKS halt;
+        //   only step 0 (ncm_steps==0) and step 2 (drift=0.50 >= 0.30) inject (#1, #2).
+        // - step period_pos (the `.` token): conv_var=0.15 <= 0.20 -> HALT REQUESTED and closes cleanly right after `.`!
+        let mut schedule: Vec<NcmStepTelemetry> = (0..period_pos)
+            .map(|i| NcmStepTelemetry {
+                p_halt: 0.95,
+                drift_energy: match i {
+                    0 => 0.00,
+                    2 => 0.50,
+                    _ => 0.10,
+                },
+                conv_var: if i == 0 { 1.00 } else { 0.45 },
+                surprise_energy: 0.10,
+                ebm_energy: 0.0,
+                cram_energy: 0.0,
+            })
+            .collect();
+        schedule.push(NcmStepTelemetry {
+            p_halt: 0.95,
+            drift_energy: 0.05,
+            conv_var: 0.15,
+            surprise_energy: 0.08,
+            ebm_energy: 0.0,
+            cram_energy: 0.0,
+        });
+        let expected_mean: f64 = schedule.iter().map(|t| t.drift_energy as f64).sum::<f64>() / schedule.len() as f64;
+        let expected_steps = period_pos + 1;
+        let runner = TelemetryMock { inner, schedule, step: 0 };
+        let specials = SpecialTokenIds::from_tokenizer(&tok);
+        let stops = server::stop_token_ids(&tok, 248_044);
+        let batcher = BatcherHandle::spawn(
+            move || Ok(runner),
+            BatcherConfig { prefill_chunk: 128, seed: Some(7) },
+            tok.clone(),
+            specials,
+            stops,
+            None,
+        )
+        .unwrap();
+        let cfg = ServerConfig {
+            model_name: "hua-35b".into(),
+            max_ctx: 4096,
+            default_loops: 1,
+            max_loops: 3,
+            default_halt: HaltMode::Off,
+            default_spec: SpecMode::Mtp,
+            tau_p1: zinfer::model::workspace::TAU_P1,
+            tau_p2: zinfer::model::workspace::TAU_P2,
+            ..ServerConfig::default()
+        };
+        let st = server::app_state(cfg, batcher, tok, None, None, None, None, 248_044);
+        let body = json!({
+            "model": "hua-35b",
+            "messages": [{"role": "user", "content": "Solve 2+2"}],
+            "temperature": 0.0,
+            "max_tokens": 32,
+            "ncm_enabled": true,
+            "ncm_halt_thresh": 0.75,
+            "ncm_min_think_tokens": 2,
+            "ncm_conv_var_thresh": 0.20,
+            "ncm_drift_inject_thresh": 0.30,
+            "chat_template_kwargs": {"enable_thinking": true}
+        });
+        let (s, v) = call_json(&st, "POST", "/v1/chat/completions", Some(body)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let m = &v["zinfer_metrics"];
+        assert_eq!(m["ncm_halted"], true, "expected halt once conv_var <= thresh: {m}");
+        assert_eq!(m["ncm_steps"], expected_steps, "conv_var should block premature halts until step {period_pos} and close cleanly after `.`: {m}");
+        assert_eq!(m["ncm_inject_steps"], 2, "drift_thresh should inject only at step 0 and step 2: {m}");
+        assert_eq!(log.lock().ncm_inject_calls, 2, "forward_soft_ncm should only inject on the 2 selected steps");
+        assert!((m["ncm_last_p_halt"].as_f64().unwrap() - 0.95).abs() < 1e-4, "unexpected ncm_last_p_halt: {m}");
+        assert!((m["ncm_last_drift_energy"].as_f64().unwrap() - 0.05).abs() < 1e-4, "unexpected ncm_last_drift_energy: {m}");
+        assert!((m["ncm_last_conv_var"].as_f64().unwrap() - 0.15).abs() < 1e-4, "unexpected ncm_last_conv_var: {m}");
+        assert!(
+            (m["ncm_mean_drift_energy"].as_f64().unwrap() - expected_mean).abs() < 1e-4,
+            "unexpected ncm_mean_drift_energy (expected {expected_mean}): {m}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ncm_discrete_mode_uses_crisp_embeddings_without_soft_blending() {
+        use anyhow::Result;
+        use zinfer::scheduler::batcher::{
+            ConfidenceStats, ForwardOut, LogitsSource, ModelRunner, MtpSeq, NcmStepTelemetry,
+            RowRequest, RowResult, StepOptions, StepSeq,
+        };
+        use zinfer::scheduler::pool::PoolBackend;
+        use zinfer::scheduler::radix::CkptBackend;
+
+        struct SpyMock {
+            inner: MockRunner,
+            calls: Arc<Mutex<Vec<(bool, bool)>>>, // (had_soft_pairs, had_ncm_inject)
+        }
+        impl CkptBackend for SpyMock {
+            fn save_to_gpu(&mut self, gpu_slot: usize, seq_slot: usize) -> Result<()> { self.inner.save_to_gpu(gpu_slot, seq_slot) }
+            fn save_prefix_to_gpu(&mut self, gpu_slot: usize, seq_slot: usize, prefix_idx: usize) -> Result<()> { self.inner.save_prefix_to_gpu(gpu_slot, seq_slot, prefix_idx) }
+            fn demote_gpu_to_cpu(&mut self, gpu_slot: usize, cpu_slot: usize) -> Result<()> { self.inner.demote_gpu_to_cpu(gpu_slot, cpu_slot) }
+            fn restore_from_gpu(&mut self, gpu_slot: usize, seq_slot: usize) -> Result<()> { self.inner.restore_from_gpu(gpu_slot, seq_slot) }
+            fn restore_from_cpu(&mut self, cpu_slot: usize, seq_slot: usize) -> Result<()> { self.inner.restore_from_cpu(cpu_slot, seq_slot) }
+            fn promote_from_seq(&mut self, seq_slot: usize, gpu_slot: usize) -> Result<()> { self.inner.promote_from_seq(seq_slot, gpu_slot) }
+        }
+        impl PoolBackend for SpyMock {
+            fn set_block_table(&mut self, slot: usize, start: usize, blocks: &[u32]) -> Result<()> { self.inner.set_block_table(slot, start, blocks) }
+            fn zero_recurrent(&mut self, slot: usize) -> Result<()> { self.inner.zero_recurrent(slot) }
+        }
+        impl ModelRunner for SpyMock {
+            fn max_seqs(&self) -> usize { self.inner.max_seqs() }
+            fn max_seq_len(&self) -> usize { self.inner.max_seq_len() }
+            fn kv_blocks(&self) -> usize { self.inner.kv_blocks() }
+            fn ckpt_capacity(&self) -> (usize, usize) { self.inner.ckpt_capacity() }
+            fn vocab_size(&self) -> usize { self.inner.vocab_size() }
+            fn eos_token_id(&self) -> u32 { self.inner.eos_token_id() }
+            fn max_tokens_per_step(&self) -> usize { self.inner.max_tokens_per_step() }
+            fn max_logit_rows(&self) -> usize { self.inner.max_logit_rows() }
+            fn max_loops(&self) -> usize { self.inner.max_loops() }
+            fn default_loops(&self) -> usize { self.inner.default_loops() }
+            fn has_mtp(&self) -> bool { self.inner.has_mtp() }
+            fn has_ncm(&self) -> bool { true }
+            fn can_snapshot(&self) -> bool { self.inner.can_snapshot() }
+            fn forward(&mut self, seqs: &[StepSeq<'_>], opts: &StepOptions) -> Result<ForwardOut> { self.inner.forward(seqs, opts) }
+            fn forward_soft(&mut self, seqs: &[StepSeq<'_>], soft: &[Option<&[(u32, f32)]>], opts: &StepOptions) -> Result<ForwardOut> {
+                self.inner.forward_soft(seqs, soft, opts)
+            }
+            fn forward_soft_ncm(
+                &mut self,
+                seqs: &[StepSeq<'_>],
+                soft: &[Option<&[(u32, f32)]>],
+                ncm_inject: &[bool],
+                opts: &StepOptions,
+            ) -> Result<ForwardOut> {
+                let mut log = self.calls.lock();
+                for (s, &inj) in soft.iter().zip(ncm_inject.iter()) {
+                    log.push((s.is_some(), inj));
+                }
+                self.inner.forward_soft_ncm(seqs, soft, ncm_inject, opts)
+            }
+            fn process_logits(&mut self, src: LogitsSource, reqs: &[RowRequest<'_>]) -> Result<Vec<RowResult>> {
+                self.inner.process_logits(src, reqs)
+            }
+            fn process_logits_with_ncm_telemetry(
+                &mut self,
+                src: LogitsSource,
+                reqs: &[RowRequest<'_>],
+                ncm_slots: &[Option<usize>],
+            ) -> Result<Vec<(RowResult, Option<ConfidenceStats>, Option<NcmStepTelemetry>)>> {
+                let base = self.inner.process_logits_with_confidence(src, reqs)?;
+                Ok(base
+                    .into_iter()
+                    .zip(ncm_slots.iter())
+                    .map(|((r, c), s)| {
+                        (
+                            r,
+                            c,
+                            s.map(|_| NcmStepTelemetry { p_halt: 0.91, drift_energy: 0.25, conv_var: 0.10, surprise_energy: 0.12, ebm_energy: 0.0, cram_energy: 0.0 }),
+                        )
+                    })
+                    .collect())
+            }
+            fn mtp_extend(&mut self, seqs: &[MtpSeq<'_>]) -> Result<()> { self.inner.mtp_extend(seqs) }
+            fn mtp_step(&mut self, slots: &[usize], tokens: &[u32], positions: &[usize]) -> Result<()> { self.inner.mtp_step(slots, tokens, positions) }
+            fn snapshot(&mut self, slot: usize) -> Result<()> { self.inner.snapshot(slot) }
+            fn restore(&mut self, slot: usize) -> Result<()> { self.inner.restore(slot) }
+            fn apply_wsp(&mut self, state: &WspState) -> Result<()> { self.inner.apply_wsp(state) }
+            fn info(&self) -> Value { self.inner.info() }
+        }
+
+        let tok = common::tokenizer();
+        let im_end = tok.token_to_id("<|im_end|>").unwrap();
+        let think_reply = "Let us carefully analyze every step of the problem in detail before giving an answer.";
+        let think_ids = common::encode(think_reply);
+        let expected_steps = think_ids
+            .iter()
+            .position(|&id| tok.decode(&[id], false).is_ok_and(|s| s.contains('.')))
+            .unwrap()
+            + 1;
+        assert!(expected_steps >= 8, "expected sentence boundary after >=8 tokens, got {expected_steps}");
+        let (inner, _log) = MockRunner::new(&think_ids, im_end, 256, 4);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = SpyMock { inner, calls: calls.clone() };
+        let specials = SpecialTokenIds::from_tokenizer(&tok);
+        let stops = server::stop_token_ids(&tok, 248_044);
+        let batcher = BatcherHandle::spawn(
+            move || Ok(runner),
+            BatcherConfig { prefill_chunk: 128, seed: Some(7) },
+            tok.clone(),
+            specials,
+            stops,
+            None,
+        )
+        .unwrap();
+        let cfg = ServerConfig {
+            model_name: "hua-35b".into(),
+            max_ctx: 4096,
+            default_loops: 1,
+            max_loops: 3,
+            default_halt: HaltMode::Off,
+            default_spec: SpecMode::Mtp,
+            tau_p1: zinfer::model::workspace::TAU_P1,
+            tau_p2: zinfer::model::workspace::TAU_P2,
+            ..ServerConfig::default()
+        };
+        let st = server::app_state(cfg, batcher, tok, None, None, None, None, 248_044);
+
+        // 1. Crisp discrete-token NCM: ncm_enabled=true, soft_thinking=false
+        let body_disc = json!({
+            "model": "hua-35b",
+            "messages": [{"role": "user", "content": "Solve 2+2"}],
+            "temperature": 0.0,
+            "max_tokens": 32,
+            "ncm_enabled": true,
+            "soft_thinking": false,
+            "ncm_halt_thresh": 0.75,
+            "ncm_min_think_tokens": 4,
+            "chat_template_kwargs": {"enable_thinking": true}
+        });
+        let (s, v) = call_json(&st, "POST", "/v1/chat/completions", Some(body_disc)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let m = &v["zinfer_metrics"];
+        assert_eq!(m["ncm_halted"], true, "discrete NCM must still run learned halt: {m}");
+        assert_eq!(m["soft_thinking_steps"], 0, "discrete NCM must not count soft_thinking steps: {m}");
+        assert_eq!(m["ncm_steps"], expected_steps, "expected {expected_steps} NCM steps (streak>=8 + clean `.` boundary): {m}");
+        assert_eq!(m["ncm_inject_steps"], expected_steps, "expected {expected_steps} NCM inject steps: {m}");
+        assert!((m["ncm_last_p_halt"].as_f64().unwrap() - 0.91).abs() < 1e-4, "unexpected p_halt: {m}");
+        {
+            let seen = calls.lock();
+            assert_eq!(seen.len(), expected_steps, "expected {expected_steps} forward_soft_ncm calls, got {seen:?}");
+            assert!(
+                seen.iter().all(|&(had_soft, had_ncm)| !had_soft && had_ncm),
+                "discrete NCM must pass soft=None and ncm_inject=true: {seen:?}"
+            );
+        }
+        calls.lock().clear();
+
+        // 2. Soft-Thinking + NCM: ncm_enabled=true, soft_thinking=true preserves blending
+        let body_soft = json!({
+            "model": "hua-35b",
+            "messages": [{"role": "user", "content": "Solve 3+3"}],
+            "temperature": 0.0,
+            "max_tokens": 32,
+            "ncm_enabled": true,
+            "soft_thinking": true,
+            "ncm_halt_thresh": 0.75,
+            "ncm_min_think_tokens": 4,
+            "chat_template_kwargs": {"enable_thinking": true}
+        });
+        let (s2, v2) = call_json(&st, "POST", "/v1/chat/completions", Some(body_soft)).await;
+        assert_eq!(s2, StatusCode::OK, "{v2}");
+        let m2 = &v2["zinfer_metrics"];
+        assert_eq!(m2["ncm_halted"], true, "soft+NCM must still halt: {m2}");
+        assert_eq!(m2["soft_thinking_steps"], expected_steps, "soft+NCM must preserve soft_thinking_steps: {m2}");
+        {
+            let seen = calls.lock();
+            assert_eq!(seen.len(), expected_steps, "expected {expected_steps} forward_soft_ncm calls for soft+NCM, got {seen:?}");
+            assert!(
+                seen.iter().all(|&(had_soft, had_ncm)| had_soft && had_ncm),
+                "soft+NCM must pass soft=Some and ncm_inject=true: {seen:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ncm_u3_surprise_halt_and_prefix_rollback_with_metrics() {
+        use anyhow::Result;
+        use zinfer::scheduler::batcher::{
+            ConfidenceStats, ForwardOut, LogitsSource, ModelRunner, MtpSeq, NcmStepTelemetry,
+            RowRequest, RowResult, StepOptions, StepSeq,
+        };
+        use zinfer::scheduler::pool::PoolBackend;
+        use zinfer::scheduler::radix::CkptBackend;
+
+        struct U3Mock {
+            inner: MockRunner,
+            step: usize,
+            saves: Arc<Mutex<usize>>,
+            restores: Arc<Mutex<usize>>,
+            saw_extra_ban: Arc<Mutex<bool>>,
+        }
+        impl CkptBackend for U3Mock {
+            fn save_to_gpu(&mut self, gpu_slot: usize, seq_slot: usize) -> Result<()> { self.inner.save_to_gpu(gpu_slot, seq_slot) }
+            fn demote_gpu_to_cpu(&mut self, gpu_slot: usize, cpu_slot: usize) -> Result<()> { self.inner.demote_gpu_to_cpu(gpu_slot, cpu_slot) }
+            fn restore_from_gpu(&mut self, gpu_slot: usize, seq_slot: usize) -> Result<()> { self.inner.restore_from_gpu(gpu_slot, seq_slot) }
+            fn restore_from_cpu(&mut self, cpu_slot: usize, seq_slot: usize) -> Result<()> { self.inner.restore_from_cpu(cpu_slot, seq_slot) }
+            fn promote_from_seq(&mut self, seq_slot: usize, gpu_slot: usize) -> Result<()> { self.inner.promote_from_seq(seq_slot, gpu_slot) }
+        }
+        impl PoolBackend for U3Mock {
+            fn set_block_table(&mut self, slot: usize, start: usize, blocks: &[u32]) -> Result<()> { self.inner.set_block_table(slot, start, blocks) }
+            fn zero_recurrent(&mut self, slot: usize) -> Result<()> { self.inner.zero_recurrent(slot) }
+        }
+        impl ModelRunner for U3Mock {
+            fn max_seqs(&self) -> usize { self.inner.max_seqs() }
+            fn max_seq_len(&self) -> usize { self.inner.max_seq_len() }
+            fn kv_blocks(&self) -> usize { self.inner.kv_blocks() }
+            fn ckpt_capacity(&self) -> (usize, usize) { self.inner.ckpt_capacity() }
+            fn vocab_size(&self) -> usize { self.inner.vocab_size() }
+            fn eos_token_id(&self) -> u32 { self.inner.eos_token_id() }
+            fn max_tokens_per_step(&self) -> usize { self.inner.max_tokens_per_step() }
+            fn max_logit_rows(&self) -> usize { self.inner.max_logit_rows() }
+            fn max_loops(&self) -> usize { self.inner.max_loops() }
+            fn default_loops(&self) -> usize { self.inner.default_loops() }
+            fn has_mtp(&self) -> bool { false }
+            fn has_ncm(&self) -> bool { true }
+            fn can_snapshot(&self) -> bool { true }
+            fn forward(&mut self, seqs: &[StepSeq<'_>], opts: &StepOptions) -> Result<ForwardOut> { self.inner.forward(seqs, opts) }
+            fn forward_soft(&mut self, seqs: &[StepSeq<'_>], soft: &[Option<&[(u32, f32)]>], opts: &StepOptions) -> Result<ForwardOut> {
+                self.inner.forward_soft(seqs, soft, opts)
+            }
+            fn forward_soft_ncm(&mut self, seqs: &[StepSeq<'_>], soft: &[Option<&[(u32, f32)]>], ncm_inject: &[bool], opts: &StepOptions) -> Result<ForwardOut> {
+                self.inner.forward_soft_ncm(seqs, soft, ncm_inject, opts)
+            }
+            fn process_logits(&mut self, src: LogitsSource, reqs: &[RowRequest<'_>]) -> Result<Vec<RowResult>> {
+                self.inner.process_logits(src, reqs)
+            }
+            fn process_logits_with_ncm_telemetry(
+                &mut self,
+                src: LogitsSource,
+                reqs: &[RowRequest<'_>],
+                ncm_slots: &[Option<usize>],
+            ) -> Result<Vec<(RowResult, Option<ConfidenceStats>, Option<NcmStepTelemetry>)>> {
+                if reqs.iter().any(|r| r.penalties.iter().any(|p| p.add.is_infinite())) && *self.restores.lock() > 0 {
+                    *self.saw_extra_ban.lock() = true;
+                }
+                let base = self.inner.process_logits_with_confidence(src, reqs)?;
+                let mut out = Vec::with_capacity(base.len());
+                for ((r, c), slot_opt) in base.into_iter().zip(ncm_slots.iter()) {
+                    let tel = slot_opt.map(|_| {
+                        let s = self.step;
+                        self.step += 1;
+                        // Steps 0..17: calm (surprise=0.10) -> saves calm checkpoint at think=16.
+                        // Steps 17..35: high surprise (0.90) -> blocks halt (0.90 > 0.50) AND triggers rollback!
+                        // Steps >=35 (after rollback): calm (0.15 <= 0.50) -> allows learned halt!
+                        let (p_halt, surp) = if s < 17 {
+                            (0.20, 0.10)
+                        } else if s < 35 {
+                            (0.95, 0.90)
+                        } else {
+                            (0.95, 0.15)
+                        };
+                        NcmStepTelemetry { p_halt, drift_energy: 0.10, conv_var: 0.10, surprise_energy: surp, ebm_energy: 0.0, cram_energy: 0.0 }
+                    });
+                    out.push((r, c, tel));
+                }
+                Ok(out)
+            }
+            fn mtp_extend(&mut self, seqs: &[MtpSeq<'_>]) -> Result<()> { self.inner.mtp_extend(seqs) }
+            fn mtp_step(&mut self, slots: &[usize], tokens: &[u32], positions: &[usize]) -> Result<()> { self.inner.mtp_step(slots, tokens, positions) }
+            fn snapshot(&mut self, slot: usize) -> Result<()> { self.inner.snapshot(slot) }
+            fn restore(&mut self, slot: usize) -> Result<()> { self.inner.restore(slot) }
+            fn save_rollback_snapshot(&mut self, slot: usize) -> Result<()> { *self.saves.lock() += 1; self.inner.snapshot(slot) }
+            fn restore_rollback_snapshot(&mut self, slot: usize) -> Result<()> { *self.restores.lock() += 1; self.inner.restore(slot) }
+            fn apply_wsp(&mut self, state: &WspState) -> Result<()> { self.inner.apply_wsp(state) }
+            fn info(&self) -> Value { self.inner.info() }
+        }
+
+        let tok = common::tokenizer();
+        let im_end = tok.token_to_id("<|im_end|>").unwrap();
+        let long_think = "Let us carefully analyze every single step of this mathematical reasoning derivation and verify all intermediate algebraic identities cleanly before giving the final answer to the problem statement in full detail.";
+        let (inner, _log) = MockRunner::new(&common::encode(long_think), im_end, 256, 4);
+        let saves = Arc::new(Mutex::new(0usize));
+        let restores = Arc::new(Mutex::new(0usize));
+        let saw_extra_ban = Arc::new(Mutex::new(false));
+        let runner = U3Mock { inner, step: 0, saves: saves.clone(), restores: restores.clone(), saw_extra_ban: saw_extra_ban.clone() };
+        let specials = SpecialTokenIds::from_tokenizer(&tok);
+        let stops = server::stop_token_ids(&tok, 248_044);
+        let batcher = BatcherHandle::spawn(
+            move || Ok(runner),
+            BatcherConfig { prefill_chunk: 128, seed: Some(7) },
+            tok.clone(),
+            specials,
+            stops,
+            None,
+        )
+        .unwrap();
+        let cfg = ServerConfig {
+            model_name: "hua-35b".into(),
+            max_ctx: 4096,
+            default_loops: 1,
+            max_loops: 3,
+            default_halt: HaltMode::Off,
+            default_spec: SpecMode::Off,
+            tau_p1: zinfer::model::workspace::TAU_P1,
+            tau_p2: zinfer::model::workspace::TAU_P2,
+            ..ServerConfig::default()
+        };
+        let st = server::app_state(cfg, batcher, tok, None, None, None, None, 248_044);
+        let body = json!({
+            "model": "hua-35b",
+            "messages": [{"role": "user", "content": "Solve 2+2"}],
+            "temperature": 0.0,
+            "max_tokens": 64,
+            "ncm_enabled": true,
+            "ncm_halt_thresh": 0.75,
+            "ncm_min_think_tokens": 8,
+            "ncm_halt_surprise_thresh": 0.50,
+            "ncm_rollback_thresh": 0.60,
+            "ncm_rollback_max": 2,
+            "chat_template_kwargs": {"enable_thinking": true}
+        });
+        let (s, v) = call_json(&st, "POST", "/v1/chat/completions", Some(body)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let m = &v["zinfer_metrics"];
+        assert_eq!(m["ncm_rollbacks"], 1, "expected exactly 1 U3 surprise prefix rollback: {m}");
+        assert_eq!(m["ncm_halted"], true, "expected halt once surprise dropped back <= 0.50 after rollback: {m}");
+        assert!(m["ncm_max_win16_surprise_energy"].as_f64().unwrap() > 0.60, "expected win16 surprise spike > 0.60: {m}");
+        assert!(*saves.lock() >= 1, "expected at least 1 calm rollback snapshot saved");
+        assert_eq!(*restores.lock(), 1, "expected exactly 1 rollback snapshot restored");
+        assert!(*saw_extra_ban.lock(), "expected diverged branch token ban penalty on the step after rollback");
+    }
+
+    #[test]
+    fn mission10_spotlight_lines_filtering_and_budget() {
+        use zinfer::model::spotlight::{
+            SpanPoolMode, SpotlightDepth, SpotlightLinesOptions, SpotlightOutput, SpotlightQuery,
+            SpotlightRequest, SpotlightSignal, SpotlightSpan, format_spotlight_lines_json,
+        };
+
+        let lines: Vec<String> = vec![
+            "Compiling zinfer v0.1.0".into(),
+            "   Checking serde v1.0".into(),
+            "   Checking tokio v1.0".into(),
+            "error[E0425]: cannot find value `aux_slot` in this scope".into(),
+            "  --> src/model/engine.rs:145:12".into(),
+            "   |".into(),
+            "145 | let x = aux_slot;".into(),
+            "   Checking rand v0.9".into(),
+            "warning: unused import".into(),
+            "error: aborting due to 1 previous error".into(),
+        ];
+        let spans: Vec<SpotlightSpan> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, _)| SpotlightSpan {
+                index: i,
+                label: None,
+                tok_start: 10 + i * 4,
+                tok_end: 10 + (i + 1) * 4,
+                line_no: Some(i + 1),
+            })
+            .collect();
+        let req = SpotlightRequest {
+            model_name: "hua-35b-v2".into(),
+            context_ids: vec![1; 50],
+            ctx_start: 10,
+            ctx_end: 50,
+            spans,
+            vision_grids: Vec::new(),
+            mm: None,
+            queries: vec![SpotlightQuery {
+                query: "Find the compiler error and file location".into(),
+                token_ids: vec![2, 3, 4],
+                score_row_offset: 1,
+            }],
+            depth: SpotlightDepth::Low,
+            signal: SpotlightSignal::Attn,
+            pool: SpanPoolMode::MaxPlusMean,
+            fold_budget_tokens: None,
+            context_lines: 1,
+            top_k_vision_points: 5,
+            return_token_scores: false,
+            return_per_head: false,
+            custom_profile: None,
+        };
+        let out = SpotlightOutput {
+            query_scores: vec![vec![0.05, 0.02, 0.03, 1.00, 0.85, 0.10, 0.45, 0.01, 0.12, 0.78]],
+            query_raw_scores: vec![vec![0.01, 0.004, 0.006, 0.20, 0.17, 0.02, 0.09, 0.002, 0.024, 0.156]],
+            vision_heatmaps: vec![Vec::new()],
+            folded: None,
+            token_scores: None,
+            per_head_scores: None,
+            layers_run: 12,
+            total_layers: 40,
+            input_tokens: 53,
+            context_tokens: 40,
+            prefill_ms: 4.2,
+            score_ms: 0.4,
+        };
+        let opts = SpotlightLinesOptions {
+            top_k: Some(2),
+            min_score: 0.5,
+            max_chars: Some(260),
+            max_lines: Some(5),
+            context_lines: 1,
+            line_numbers: true,
+        };
+        let v = format_spotlight_lines_json(&lines, &req, &out, &opts);
+        assert_eq!(v["object"], "spotlight_lines");
+        assert_eq!(v["depth"], "low");
+        assert_eq!(v["layers_run"], 12);
+        assert_eq!(v["total_layers"], 40);
+        // Top 2 ranked lines must be index 3 (line 4, score 1.0) and index 4 (line 5, score 0.85).
+        let ranked = v["ranked_lines"].as_array().unwrap();
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0]["line"], 4);
+        assert_eq!(ranked[1]["line"], 5);
+        // With context_lines=1 around lines 4 and 5 (indices 3, 4), window covers indices 2, 3, 4, 5 (4 lines <= max_lines=5).
+        let sel: Vec<u64> = v["selected_indices"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect();
+        assert_eq!(sel, vec![2, 3, 4, 5]);
+        let txt = v["filtered_text"].as_str().unwrap();
+        assert!(txt.contains("... (2 lines omitted) ..."), "expected head gap marker: {txt}");
+        assert!(txt.contains("4: error[E0425]: cannot find value `aux_slot` in this scope"), "expected numbered error line: {txt}");
+        assert!(txt.contains("... (4 lines omitted) ..."), "expected tail gap marker: {txt}");
+        assert_eq!(v["stats"]["kept_lines"], 4);
+        assert_eq!(v["stats"]["omitted_lines"], 6);
+        assert!(v["stats"]["compression_ratio"].as_f64().unwrap() < 1.0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mission21_ncm_v2_breadth_k_and_branch_pruning_metrics() {
+        use anyhow::Result;
+        use zinfer::model::ncm::NcmConfig;
+        use zinfer::scheduler::batcher::{
+            ConfidenceStats, ForwardOut, LogitsSource, ModelRunner, MtpSeq, NcmStepTelemetry,
+            RowRequest, RowResult, StepOptions, StepSeq,
+        };
+        use zinfer::scheduler::pool::PoolBackend;
+        use zinfer::scheduler::radix::CkptBackend;
+
+        // 1. Verify NcmConfig parses the live P2 NCM-v2 sidecar schema (`max_breadth_k <= 4`,
+        //    `ebm_prune_warmup`, `ebm_prune_delta`) and enforces the K<=4 clamp.
+        let cfg_v2: NcmConfig = serde_json::from_str(
+            r#"{"hidden_size":2048,"latent_dim":1024,"max_breadth_k":4,"ebm_prune_warmup":4,"ebm_prune_delta":1.25}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg_v2.effective_breadth_k(None), 4);
+        assert_eq!(cfg_v2.effective_breadth_k(Some(2)), 2);
+        assert_eq!(cfg_v2.ebm_prune_warmup, 4);
+        assert!((cfg_v2.ebm_prune_delta - 1.25).abs() < 1e-6);
+
+        let cfg_clamped: NcmConfig = serde_json::from_str(
+            r#"{"hidden_size":2048,"breadth_k":9}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg_clamped.effective_breadth_k(None), 4, "breadth_k must clamp to K<=4");
+
+        // 2. Verify `/v1/chat/completions` exposes `breadth_k`, `ncm_pruned_branches`, and
+        //    `ncm_early_stopped` in `zinfer_metrics` when NCM-v2 (K=4) runs vs when disabled.
+        struct NcmV2Mock {
+            inner: MockRunner,
+            step: usize,
+        }
+        impl CkptBackend for NcmV2Mock {
+            fn save_to_gpu(&mut self, gpu_slot: usize, seq_slot: usize) -> Result<()> { self.inner.save_to_gpu(gpu_slot, seq_slot) }
+            fn demote_gpu_to_cpu(&mut self, gpu_slot: usize, cpu_slot: usize) -> Result<()> { self.inner.demote_gpu_to_cpu(gpu_slot, cpu_slot) }
+            fn restore_from_gpu(&mut self, gpu_slot: usize, seq_slot: usize) -> Result<()> { self.inner.restore_from_gpu(gpu_slot, seq_slot) }
+            fn restore_from_cpu(&mut self, cpu_slot: usize, seq_slot: usize) -> Result<()> { self.inner.restore_from_cpu(cpu_slot, seq_slot) }
+            fn promote_from_seq(&mut self, seq_slot: usize, gpu_slot: usize) -> Result<()> { self.inner.promote_from_seq(seq_slot, gpu_slot) }
+        }
+        impl PoolBackend for NcmV2Mock {
+            fn set_block_table(&mut self, slot: usize, start: usize, blocks: &[u32]) -> Result<()> { self.inner.set_block_table(slot, start, blocks) }
+            fn zero_recurrent(&mut self, slot: usize) -> Result<()> { self.inner.zero_recurrent(slot) }
+        }
+        impl ModelRunner for NcmV2Mock {
+            fn max_seqs(&self) -> usize { self.inner.max_seqs() }
+            fn max_seq_len(&self) -> usize { self.inner.max_seq_len() }
+            fn kv_blocks(&self) -> usize { self.inner.kv_blocks() }
+            fn ckpt_capacity(&self) -> (usize, usize) { self.inner.ckpt_capacity() }
+            fn vocab_size(&self) -> usize { self.inner.vocab_size() }
+            fn eos_token_id(&self) -> u32 { self.inner.eos_token_id() }
+            fn max_tokens_per_step(&self) -> usize { self.inner.max_tokens_per_step() }
+            fn max_logit_rows(&self) -> usize { self.inner.max_logit_rows() }
+            fn max_loops(&self) -> usize { self.inner.max_loops() }
+            fn default_loops(&self) -> usize { self.inner.default_loops() }
+            fn has_mtp(&self) -> bool { false }
+            fn has_ncm(&self) -> bool { true }
+            fn ncm_breadth_k(&self) -> usize { 4 }
+            fn ncm_ebm_prune_params(&self) -> (usize, f32) { (4, 1.25) }
+            fn can_snapshot(&self) -> bool { false }
+            fn forward(&mut self, seqs: &[StepSeq<'_>], opts: &StepOptions) -> Result<ForwardOut> { self.inner.forward(seqs, opts) }
+            fn forward_soft(&mut self, seqs: &[StepSeq<'_>], soft: &[Option<&[(u32, f32)]>], opts: &StepOptions) -> Result<ForwardOut> {
+                self.inner.forward_soft(seqs, soft, opts)
+            }
+            fn forward_soft_ncm(&mut self, seqs: &[StepSeq<'_>], soft: &[Option<&[(u32, f32)]>], ncm_inject: &[bool], opts: &StepOptions) -> Result<ForwardOut> {
+                self.inner.forward_soft_ncm(seqs, soft, ncm_inject, opts)
+            }
+            fn process_logits(&mut self, src: LogitsSource, reqs: &[RowRequest<'_>]) -> Result<Vec<RowResult>> {
+                self.inner.process_logits(src, reqs)
+            }
+            fn process_logits_with_ncm_telemetry(
+                &mut self,
+                src: LogitsSource,
+                reqs: &[RowRequest<'_>],
+                ncm_slots: &[Option<usize>],
+            ) -> Result<Vec<(RowResult, Option<ConfidenceStats>, Option<NcmStepTelemetry>)>> {
+                let base = self.inner.process_logits_with_confidence(src, reqs)?;
+                let mut out = Vec::with_capacity(base.len());
+                for ((r, c), slot_opt) in base.into_iter().zip(ncm_slots.iter()) {
+                    let tel = slot_opt.map(|_| {
+                        let s = self.step;
+                        self.step += 1;
+                        // Warmup steps 0..4 establish min_ebm=0.50; step 4..6 spike to 2.20
+                        // (delta=1.70 >= 1.25) to prune K-1=3 sibling branches per spike step.
+                        let ebm = if (4..6).contains(&s) { 2.20 } else { 0.50 };
+                        NcmStepTelemetry {
+                            p_halt: 0.92,
+                            drift_energy: 0.20,
+                            conv_var: 0.10,
+                            surprise_energy: 0.10,
+                            ebm_energy: ebm,
+                            cram_energy: 0.0,
+                        }
+                    });
+                    out.push((r, c, tel));
+                }
+                Ok(out)
+            }
+            fn mtp_extend(&mut self, seqs: &[MtpSeq<'_>]) -> Result<()> { self.inner.mtp_extend(seqs) }
+            fn mtp_step(&mut self, slots: &[usize], tokens: &[u32], positions: &[usize]) -> Result<()> { self.inner.mtp_step(slots, tokens, positions) }
+            fn snapshot(&mut self, slot: usize) -> Result<()> { self.inner.snapshot(slot) }
+            fn restore(&mut self, slot: usize) -> Result<()> { self.inner.restore(slot) }
+            fn apply_wsp(&mut self, state: &WspState) -> Result<()> { self.inner.apply_wsp(state) }
+            fn info(&self) -> Value { self.inner.info() }
+        }
+
+        let tok = common::tokenizer();
+        let im_end = tok.token_to_id("<|im_end|>").unwrap();
+        let think_reply = "Let us carefully analyze every step of the problem in detail before giving an answer.";
+        let (inner, _log) = MockRunner::new(&common::encode(think_reply), im_end, 256, 4);
+        let runner = NcmV2Mock { inner, step: 0 };
+        let specials = SpecialTokenIds::from_tokenizer(&tok);
+        let stops = server::stop_token_ids(&tok, 248_044);
+        let batcher = BatcherHandle::spawn(
+            move || Ok(runner),
+            BatcherConfig { prefill_chunk: 128, seed: Some(7) },
+            tok.clone(),
+            specials,
+            stops,
+            None,
+        )
+        .unwrap();
+        let cfg = ServerConfig {
+            model_name: "hua-35b".into(),
+            max_ctx: 4096,
+            default_loops: 1,
+            max_loops: 3,
+            default_halt: HaltMode::Off,
+            default_spec: SpecMode::Off,
+            tau_p1: zinfer::model::workspace::TAU_P1,
+            tau_p2: zinfer::model::workspace::TAU_P2,
+            ..ServerConfig::default()
+        };
+        let st = server::app_state(cfg, batcher, tok, None, None, None, None, 248_044);
+
+        let body_on = json!({
+            "model": "hua-35b",
+            "messages": [{"role": "user", "content": "Solve 2+2"}],
+            "temperature": 1.0,
+            "max_tokens": 32,
+            "ncm_enabled": true,
+            "ncm_halt_thresh": 0.75,
+            "ncm_min_think_tokens": 4,
+            "chat_template_kwargs": {"enable_thinking": true}
+        });
+        let (s, v) = call_json(&st, "POST", "/v1/chat/completions", Some(body_on)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let m = &v["zinfer_metrics"];
+        assert_eq!(m["breadth_k"], 4, "expected NCM-v2 breadth_k=4 in zinfer_metrics: {m}");
+        assert_eq!(m["ncm_pruned_branches"], 6, "expected 2 EBM spike steps x (K-1=3) pruned branches: {m}");
+        assert!(m["ncm_early_stopped"].as_u64().unwrap() >= 3, "expected 2 EBM prunes + 1 NCM halt early-stop: {m}");
+        assert_eq!(m["ncm_halted"], true, "expected NCM learned halt: {m}");
+
+        let body_off = json!({
+            "model": "hua-35b",
+            "messages": [{"role": "user", "content": "Solve 2+2"}],
+            "temperature": 1.0,
+            "max_tokens": 8,
+            "ncm_enabled": false,
+            "chat_template_kwargs": {"enable_thinking": true}
+        });
+        let (s2, v2) = call_json(&st, "POST", "/v1/chat/completions", Some(body_off)).await;
+        assert_eq!(s2, StatusCode::OK, "{v2}");
+        let m2 = &v2["zinfer_metrics"];
+        assert_eq!(m2["breadth_k"], 0, "expected breadth_k=0 when NCM disabled: {m2}");
+        assert_eq!(m2["ncm_pruned_branches"], 0);
+        assert_eq!(m2["ncm_early_stopped"], 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mission31_latent_scratchpad_off_preserves_verbal_thinking_and_reasoning_effort() {
+        let tok = common::tokenizer();
+        let im_end = tok.token_to_id("<|im_end|>").unwrap();
+        let reply = "step by step reasoning</think>\nFinal answer: 42";
+        let (runner, _log) = MockRunner::new(&common::encode(reply), im_end, 256, 4);
+        let specials = SpecialTokenIds::from_tokenizer(&tok);
+        let stops = server::stop_token_ids(&tok, 248_044);
+        let batcher = BatcherHandle::spawn(
+            move || Ok(runner),
+            BatcherConfig { prefill_chunk: 128, seed: Some(7) },
+            tok.clone(),
+            specials,
+            stops,
+            None,
+        )
+        .unwrap();
+        let cfg = ServerConfig {
+            model_name: "hua-35b".into(),
+            max_ctx: 4096,
+            default_loops: 1,
+            max_loops: 3,
+            default_halt: HaltMode::Off,
+            default_spec: SpecMode::Off,
+            tau_p1: zinfer::model::workspace::TAU_P1,
+            tau_p2: zinfer::model::workspace::TAU_P2,
+            ..ServerConfig::default()
+        };
+        let st = server::app_state(cfg, batcher, tok, None, None, None, None, 248_044);
+
+        // 1. `latent_scratchpad_mode: "off"` + `enable_thinking: true` + `reasoning_effort: "high"`
+        // MUST succeed with HTTP 200 (never HTTP 422) and preserve verbal thinking (reasoning_content).
+        let body_off_think = json!({
+            "model": "hua-35b",
+            "messages": [{"role": "user", "content": "Solve 6*7"}],
+            "temperature": 1.0,
+            "max_tokens": 32,
+            "reasoning_effort": "high",
+            "latent_scratchpad_mode": "off",
+            "chat_template_kwargs": {"enable_thinking": true}
+        });
+        let (s1, v1) = call_json(&st, "POST", "/v1/chat/completions", Some(body_off_think)).await;
+        assert_eq!(s1, StatusCode::OK, "latent_scratchpad_mode=off + enable_thinking=true + reasoning_effort=high must NOT 422: {v1}");
+        let msg1 = &v1["choices"][0]["message"];
+        assert_eq!(msg1["content"].as_str(), Some("Final answer: 42"), "unexpected content: {v1}");
+        assert!(
+            msg1["reasoning_content"].as_str().is_some_and(|r| r.contains("step by step")),
+            "latent_scratchpad_mode=off must preserve verbal thinking: {v1}"
+        );
+        assert_eq!(v1["zinfer_metrics"]["latent_steps"], 0);
+        assert_eq!(v1["zinfer_metrics"]["breadth_k"], 0);
+
+        // 2. `latent_scratchpad_mode: "off"` with default thinking (no explicit `enable_thinking`)
+        // + `reasoning_effort: "high"` MUST also succeed with HTTP 200 and verbal thinking enabled.
+        let body_off_default = json!({
+            "model": "hua-35b",
+            "messages": [{"role": "user", "content": "Solve 6*7"}],
+            "temperature": 1.0,
+            "max_tokens": 32,
+            "reasoning_effort": "high",
+            "latent_scratchpad_mode": "off"
+        });
+        let (s2, v2) = call_json(&st, "POST", "/v1/chat/completions", Some(body_off_default)).await;
+        assert_eq!(s2, StatusCode::OK, "latent_scratchpad_mode=off + reasoning_effort=high must NOT 422: {v2}");
+        assert!(
+            v2["choices"][0]["message"]["reasoning_content"].as_str().is_some_and(|r| r.contains("step by step")),
+            "latent_scratchpad_mode=off with default enable_thinking must preserve verbal thinking: {v2}"
+        );
+
+        // 3. Explicit LCU zero-latent ablation (`zero_latent_conditioning: true` or `latent_steps: 0`)
+        // MUST still force `eff_enable_thinking = Some(false)` (no verbal reasoning_content).
+        for ablation_body in [
+            json!({
+                "model": "hua-35b",
+                "messages": [{"role": "user", "content": "Solve 6*7"}],
+                "temperature": 0.7,
+                "max_tokens": 32,
+                "zero_latent_conditioning": true
+            }),
+            json!({
+                "model": "hua-35b",
+                "messages": [{"role": "user", "content": "Solve 6*7"}],
+                "temperature": 0.7,
+                "max_tokens": 32,
+                "latent_steps": 0
+            }),
+        ] {
+            let (sa, va) = call_json(&st, "POST", "/v1/chat/completions", Some(ablation_body)).await;
+            assert_eq!(sa, StatusCode::OK, "{va}");
+            assert!(
+                va["choices"][0]["message"].get("reasoning_content").is_none()
+                    || va["choices"][0]["message"]["reasoning_content"].is_null(),
+                "zero_latent_ablation must keep thinking OFF: {va}"
+            );
+        }
     }
 }

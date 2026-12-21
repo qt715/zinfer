@@ -149,19 +149,50 @@ fn ordered_messages(messages: &[Value]) -> Vec<&Value> {
     ordered
 }
 
-pub fn render(messages: &[Value], tools: Option<&[Value]>, opts: &TemplateOptions) -> Result<String> {
+fn resolve_effort(opts: &TemplateOptions) -> Result<&str> {
     let effort = opts.reasoning_effort.as_deref();
     if let Some(e) = effort
         && !matches!(e, "xhigh" | "high" | "low" | "off")
     {
         bail!("Unexpected reasoning effort {e}. Supported efforts are xhigh, high, low and off.");
     }
-    let effort = match (opts.enable_thinking, effort) {
+    match (opts.enable_thinking, effort) {
         (Some(true), Some("off")) => bail!("Conflicting thinking settings: enable_thinking=true with reasoning_effort=off."),
         (Some(false), Some(e)) if e != "off" => bail!("Conflicting thinking settings: enable_thinking=false with reasoning_effort={e}."),
-        (Some(false), _) => "off",
-        (_, e) => e.unwrap_or("high"),
-    };
+        (Some(false), _) => Ok("off"),
+        (_, e) => Ok(e.unwrap_or("high")),
+    }
+}
+
+/// Render the leading static system+tools prefix shared across agent turns (for radix anchor checkpointing).
+pub fn render_system_prefix(messages: &[Value], tools: Option<&[Value]>, opts: &TemplateOptions) -> Result<String> {
+    let effort = resolve_effort(opts)?;
+    let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
+    if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+        out.push_str("\n\n");
+        render_tools(&mut out, tools)?;
+    }
+    out.push_str("<|im_end|>\n");
+    for message in ordered_messages(messages) {
+        let r = role(message);
+        if matches!(r, "system" | "developer") {
+            let content = render_content(message.get("content"), false)?;
+            writeln!(out, "<|im_start|>system\n{content}<|im_end|>")?;
+        } else {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn split_leading_think(content: &str) -> Option<(&str, &str)> {
+    let after_open = content.trim_start().strip_prefix("<think>")?;
+    let end = after_open.find("</think>")?;
+    Some((&after_open[..end], &after_open[end + "</think>".len()..]))
+}
+
+pub fn render(messages: &[Value], tools: Option<&[Value]>, opts: &TemplateOptions) -> Result<String> {
+    let effort = resolve_effort(opts)?;
     let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
     if let Some(tools) = tools.filter(|t| !t.is_empty()) {
         out.push_str("\n\n");
@@ -179,15 +210,26 @@ pub fn render(messages: &[Value], tools: Option<&[Value]>, opts: &TemplateOption
                 writeln!(out, "<|im_start|>{r}\n{content}<|im_end|>")?;
             }
             "assistant" => {
-                let reasoning = if last_user.is_some_and(|last| i < last) {
-                    String::new()
+                let explicit_reasoning =
+                    render_content(message.get("reasoning_content").or_else(|| message.get("reasoning")), true)?;
+                let strip_history_thinking = last_user.is_some_and(|last| i < last);
+                // Guard against harnesses that send `<think>...</think>` inside `content` without
+                // populating `reasoning_content`, avoiding `<think></think><think>...` double-wrapping.
+                let (reasoning, body): (&str, &str) = if py_strip(&explicit_reasoning).is_empty() {
+                    if let Some((embedded_reasoning, tail)) = split_leading_think(&content) {
+                        if strip_history_thinking { ("", tail) } else { (embedded_reasoning, tail) }
+                    } else {
+                        ("", content.as_str())
+                    }
+                } else if strip_history_thinking {
+                    ("", content.as_str())
                 } else {
-                    render_content(message.get("reasoning_content").or_else(|| message.get("reasoning")), true)?
+                    (explicit_reasoning.as_str(), content.as_str())
                 };
                 out.push_str("<|im_start|>assistant\n<think>");
-                out.push_str(py_strip(&reasoning));
+                out.push_str(py_strip(reasoning));
                 out.push_str("</think>");
-                out.push_str(py_strip(&content));
+                out.push_str(py_strip(body));
                 if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
                     render_tool_calls(&mut out, calls)?;
                 }

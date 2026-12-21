@@ -107,6 +107,7 @@ struct Projection {
 pub struct WorkspaceWeights {
     entry: Projection,
     mixers: Vec<(usize, Projection)>,
+    entropy_probe: Option<(DeviceVec, f32)>,
     pub bytes: usize,
 }
 fn values(st: &SafeTensors<'_>, name: &str, shape: &[usize], dtype: Dtype) -> Result<Vec<f32>> {
@@ -123,7 +124,12 @@ impl WorkspaceWeights {
         let raw = fs::read(&sidecar.path)?;
         let st = SafeTensors::deserialize(&raw)?;
         let c = &sidecar.cfg;
-        ensure!(st.len() == 10 + 9 * c.mixer_layers.len(), "unexpected v3 tensor count");
+        let base_tensors = 10 + 9 * c.mixer_layers.len();
+        let has_probe = st.tensor("entropy_probe.weight").is_ok();
+        ensure!(
+            st.len() == base_tensors + if has_probe { 2 } else { 0 },
+            "unexpected v3 tensor count"
+        );
         let (hc, d) = (c.hc_count, c.hidden_size);
         let dim = hc * d;
         let mut bytes = 0;
@@ -148,7 +154,23 @@ impl WorkspaceWeights {
         };
         let entry = projection("workspace_entry", true, c.entry_rank)?;
         let mixers = c.mixer_layers.iter().map(|&i| Ok((i, projection(&format!("cross_pass_mixers.{i}"), false, c.mixer_rank)?))).collect::<Result<_>>()?;
-        Ok(Self { entry, mixers, bytes })
+        let entropy_probe = if has_probe {
+            let w = DeviceVec::from_slice(&values(&st, "entropy_probe.weight", &[d], Dtype::F32)?)?;
+            let b = values(&st, "entropy_probe.bias", &[1], Dtype::F32)?[0];
+            bytes += d * 4;
+            Some((w, b))
+        } else {
+            None
+        };
+        Ok(Self { entry, mixers, entropy_probe, bytes })
+    }
+    pub fn has_entropy_probe(&self) -> bool { self.entropy_probe.is_some() }
+    pub fn entropy_probe(&self, arch: &ArchConfig, stream: &Stream, x: *const f32, t: usize, out: *mut f32) -> Result<()> {
+        let (w, b) = self.entropy_probe.as_ref().context("halt_mode=entropy_probe requires entropy_probe.weight/bias in loop_sidecar.safetensors")?;
+        unsafe {
+            kcheck(ffi::zf_workspace_entropy_probe(x, w.ptr(), *b, t as i32, arch.hc_count as i32, arch.hidden_size as i32, out, stream.raw()), "workspace_entropy_probe")?;
+        }
+        Ok(())
     }
     pub fn scratch(&self, tokens: usize, arch: &ArchConfig) -> Result<WorkspaceScratch> {
         let dim = arch.hc_dim();

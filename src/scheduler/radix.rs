@@ -13,15 +13,33 @@ pub type NodeId = usize;
 
 /// Checkpoint data movement. `gpu_slot`/`cpu_slot` index fixed-capacity arenas; `seq_slot` is an
 /// active sequence slot of the paged pool (all GDN recurrent and convolution states, plus PLE convolution history).
+/// Source of recurrent state when inserting a prefix checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CkptSource {
+    Live,
+    Prefix(usize),
+}
+
 pub trait CkptBackend {
     fn save_to_gpu(&mut self, gpu_slot: usize, seq_slot: usize) -> Result<()>;
+    /// Save the exact speculative verification prefix `prefix_idx` of `seq_slot` without disturbing live state.
+    fn save_prefix_to_gpu(&mut self, _gpu_slot: usize, _seq_slot: usize, _prefix_idx: usize) -> Result<()> {
+        anyhow::bail!("save_prefix_to_gpu not supported by this backend")
+    }
+    /// Save `seq_slot`'s live recurrent state directly to a CPU pinned checkpoint slot (used when `max_gpu == 0`).
+    fn save_to_cpu(&mut self, _cpu_slot: usize, _seq_slot: usize) -> Result<()> {
+        anyhow::bail!("save_to_cpu not supported by this backend")
+    }
+    /// Save the exact speculative verification prefix `prefix_idx` of `seq_slot` directly to a CPU slot.
+    fn save_prefix_to_cpu(&mut self, _cpu_slot: usize, _seq_slot: usize, _prefix_idx: usize) -> Result<()> {
+        anyhow::bail!("save_prefix_to_cpu not supported by this backend")
+    }
     fn demote_gpu_to_cpu(&mut self, gpu_slot: usize, cpu_slot: usize) -> Result<()>;
     fn restore_from_gpu(&mut self, gpu_slot: usize, seq_slot: usize) -> Result<()>;
     fn restore_from_cpu(&mut self, cpu_slot: usize, seq_slot: usize) -> Result<()>;
     /// After a CPU-tier hit: snapshot the (now restored) sequence slot into a GPU arena slot.
     fn promote_from_seq(&mut self, seq_slot: usize, gpu_slot: usize) -> Result<()>;
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tier {
     Gpu,
@@ -53,7 +71,6 @@ pub struct RecurrentCheckpointStore {
 
 impl RecurrentCheckpointStore {
     pub fn new(max_gpu: usize, max_cpu: usize) -> Self {
-        let max_gpu = max_gpu.max(1);
         Self {
             max_gpu,
             max_cpu,
@@ -79,18 +96,36 @@ impl RecurrentCheckpointStore {
         self.cpu.len()
     }
 
-    /// Make room in the hot tier by demoting the oldest GPU checkpoint (or dropping it).
+    /// Select the oldest non-anchor, non-branch checkpoint in `queue`, falling back to index 0 (oldest LRU).
+    fn pick_victim(queue: &VecDeque<Ckpt>, nodes: &[RadixNode]) -> usize {
+        queue
+            .iter()
+            .position(|c| {
+                let n = &nodes[c.node];
+                !n.is_anchor && n.children.len() <= 1
+            })
+            .unwrap_or(0)
+    }
+
+    /// Make room in the CPU tier by dropping the oldest non-protected CPU checkpoint.
+    fn make_cpu_room(&mut self, nodes: &mut [RadixNode]) {
+        while self.cpu.len() >= self.max_cpu {
+            let ci = Self::pick_victim(&self.cpu, nodes);
+            let drop = self.cpu.remove(ci).expect("cpu tier full");
+            if nodes[drop.node].ckpt_id == Some(drop.id) {
+                nodes[drop.node].ckpt_id = None;
+            }
+            self.free_cpu.push(drop.slot);
+        }
+    }
+
+    /// Make room in the hot tier by demoting the oldest non-protected GPU checkpoint (or dropping it).
     fn make_gpu_room<B: CkptBackend>(&mut self, nodes: &mut [RadixNode], be: &mut B) -> Result<()> {
         while self.gpu.len() >= self.max_gpu {
-            let old = self.gpu.pop_front().expect("gpu tier full");
+            let gi = Self::pick_victim(&self.gpu, nodes);
+            let old = self.gpu.remove(gi).expect("gpu tier full");
             if self.max_cpu > 0 {
-                while self.cpu.len() >= self.max_cpu {
-                    let drop = self.cpu.pop_front().expect("cpu tier full");
-                    if nodes[drop.node].ckpt_id == Some(drop.id) {
-                        nodes[drop.node].ckpt_id = None;
-                    }
-                    self.free_cpu.push(drop.slot);
-                }
+                self.make_cpu_room(nodes);
                 let cslot = self.free_cpu.pop().expect("cpu arena slot");
                 be.demote_gpu_to_cpu(old.slot, cslot)?;
                 self.free_gpu.push(old.slot);
@@ -105,21 +140,48 @@ impl RecurrentCheckpointStore {
         Ok(())
     }
 
-    fn save<B: CkptBackend>(&mut self, nodes: &mut [RadixNode], node: NodeId, seq_slot: usize, be: &mut B) -> Result<u64> {
+    fn save<B: CkptBackend>(&mut self, nodes: &mut [RadixNode], node: NodeId, seq_slot: usize, src: CkptSource, be: &mut B) -> Result<u64> {
         if let Some(old) = nodes[node].ckpt_id {
             self.delete(nodes, Some(old));
+        }
+        if self.max_gpu == 0 {
+            if self.max_cpu == 0 {
+                return Ok(0);
+            }
+            self.make_cpu_room(nodes);
+            let cid = self.next_id;
+            self.next_id += 1;
+            let cslot = self.free_cpu.pop().expect("cpu arena slot");
+            let save_res = match src {
+                CkptSource::Live => be.save_to_cpu(cslot, seq_slot),
+                CkptSource::Prefix(idx) => be.save_prefix_to_cpu(cslot, seq_slot, idx),
+            };
+            if let Err(e) = save_res {
+                self.free_cpu.push(cslot);
+                return Err(e);
+            }
+            self.cpu.push_back(Ckpt { id: cid, node, tier: Tier::Cpu, slot: cslot });
+            nodes[node].ckpt_id = Some(cid);
+            self.stores += 1;
+            return Ok(cid);
         }
         self.make_gpu_room(nodes, be)?;
         let cid = self.next_id;
         self.next_id += 1;
         let gslot = self.free_gpu.pop().expect("gpu arena slot");
-        be.save_to_gpu(gslot, seq_slot)?;
+        let save_res = match src {
+            CkptSource::Live => be.save_to_gpu(gslot, seq_slot),
+            CkptSource::Prefix(idx) => be.save_prefix_to_gpu(gslot, seq_slot, idx),
+        };
+        if let Err(e) = save_res {
+            self.free_gpu.push(gslot);
+            return Err(e);
+        }
         self.gpu.push_back(Ckpt { id: cid, node, tier: Tier::Gpu, slot: gslot });
         nodes[node].ckpt_id = Some(cid);
         self.stores += 1;
         Ok(cid)
     }
-
     fn restore_into<B: CkptBackend>(&mut self, nodes: &mut [RadixNode], id: u64, seq_slot: usize, be: &mut B) -> Result<bool> {
         if let Some(pos) = self.gpu.iter().position(|c| c.id == id) {
             let ck = self.gpu.remove(pos).expect("GPU checkpoint position");
@@ -131,12 +193,17 @@ impl RecurrentCheckpointStore {
         if let Some(pos) = self.cpu.iter().position(|c| c.id == id) {
             let ck = self.cpu.remove(pos).expect("CPU checkpoint position");
             be.restore_from_cpu(ck.slot, seq_slot)?;
-            self.free_cpu.push(ck.slot);
-            self.make_gpu_room(nodes, be)?;
-            let gslot = self.free_gpu.pop().expect("gpu arena slot");
-            be.promote_from_seq(seq_slot, gslot)?;
-            debug_assert_eq!(ck.tier, Tier::Cpu);
-            self.gpu.push_back(Ckpt { tier: Tier::Gpu, slot: gslot, ..ck });
+            if self.max_gpu > 0 {
+                self.free_cpu.push(ck.slot);
+                self.make_gpu_room(nodes, be)?;
+                let gslot = self.free_gpu.pop().expect("gpu arena slot");
+                be.promote_from_seq(seq_slot, gslot)?;
+                debug_assert_eq!(ck.tier, Tier::Cpu);
+                self.gpu.push_back(Ckpt { tier: Tier::Gpu, slot: gslot, ..ck });
+            } else {
+                // Keep directly in CPU tier (MRU position) when VRAM GPU checkpoints are disabled (`gpu_ckpts=0`).
+                self.cpu.push_back(ck);
+            }
             self.cpu_hits += 1;
             return Ok(true);
         }
@@ -179,7 +246,7 @@ impl RecurrentCheckpointStore {
 #[derive(Debug, Clone)]
 pub struct RadixNode {
     pub uid: u64,
-    pub num_loops: usize,
+    pub cache_key: u64,
     pub key: Vec<u32>,
     pub blocks: Vec<u32>,
     pub parent: Option<NodeId>,
@@ -188,6 +255,7 @@ pub struct RadixNode {
     pub lock_ref: i64,
     pub last_access: u64,
     pub ckpt_id: Option<u64>,
+    pub is_anchor: bool,
     alive: bool,
 }
 
@@ -206,13 +274,67 @@ pub struct PrefixMatch {
     pub matched_tokens: usize,
 }
 
+/// Brief 12 #3 — `CatchUp` (`OpenReview #15833`) configuration for hybrid GDN + QSA prefix recovery.
+/// When QSA KV pages match past the deepest live GDN recurrent checkpoint, replays ONLY a short
+/// tail (`replay_fraction in [0.10, 0.50]`) through pre-first-QSA GDN layers (`0..first_qsa_layer`),
+/// reusing all matched QSA KV blocks and deeper GDN checkpoint states.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CatchUpConfig {
+    pub enabled: bool,
+    /// Fraction of the checkpoint gap `[ckpt_tokens .. kv_tokens)` to replay through pre-QSA GDN layers (`0.10..=0.50`).
+    pub replay_fraction: f32,
+    /// Minimum gap in tokens before CatchUp activates (default `BLOCK_SIZE = 16`).
+    pub min_gap_tokens: usize,
+}
+
+impl Default for CatchUpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            replay_fraction: 0.25,
+            min_gap_tokens: BLOCK_SIZE,
+        }
+    }
+}
+
+/// Outcome of [`HybridRadixCache::match_prefix_catchup`]: reuses all matched QSA KV blocks up to
+/// `kv_tokens`, restores `ckpt_node` if present, and replays only `[replay_start .. kv_tokens)`
+/// through pre-first-QSA GDN layers (`0..first_qsa_layer`).
+#[derive(Debug, Clone)]
+pub struct CatchUpPlan {
+    pub ckpt_node: Option<NodeId>,
+    pub ckpt_tokens: usize,
+    pub kv_node: NodeId,
+    pub kv_tokens: usize,
+    pub kv_blocks: Vec<u32>,
+    pub replay_start: usize,
+    pub replay_len: usize,
+}
+
+impl CatchUpPlan {
+    /// Gap between deepest live GDN checkpoint and deepest matched QSA KV page.
+    pub fn gap_tokens(&self) -> usize {
+        self.kv_tokens.saturating_sub(self.ckpt_tokens)
+    }
+
+    /// Fraction of full-model prefill layer-token work performed by CatchUp on the gap:
+    /// `(replay_len * first_qsa_layer) / (gap_tokens * total_layers)`.
+    pub fn gap_compute_ratio(&self, total_layers: usize, first_qsa_layer: usize) -> f64 {
+        let gap = self.gap_tokens();
+        if gap == 0 || total_layers == 0 {
+            return 0.0;
+        }
+        (self.replay_len as f64 * first_qsa_layer as f64) / (gap as f64 * total_layers as f64)
+    }
+}
+
 pub struct HybridRadixCache {
     nodes: Vec<RadixNode>,
     free_nodes: Vec<NodeId>,
     next_uid: u64,
     clock: u64,
-    roots: HashMap<usize, NodeId>,
-    eviction_heap: BinaryHeap<Reverse<(u8, u64, u64, NodeId)>>,
+    roots: HashMap<u64, NodeId>,
+    eviction_heap: BinaryHeap<Reverse<(u8, u8, u64, u64, NodeId)>>,
     eviction_stack: Vec<NodeId>,
     pub ckpts: RecurrentCheckpointStore,
     pub total_cached_blocks: usize,
@@ -261,14 +383,14 @@ impl HybridRadixCache {
         }
     }
 
-    fn get_root(&mut self, num_loops: usize) -> NodeId {
-        if let Some(&r) = self.roots.get(&num_loops) {
+    fn get_root(&mut self, cache_key: u64) -> NodeId {
+        if let Some(&r) = self.roots.get(&cache_key) {
             return r;
         }
         let now = self.tick();
         let r = self.alloc_node(RadixNode {
             uid: 0,
-            num_loops,
+            cache_key,
             key: Vec::new(),
             blocks: Vec::new(),
             parent: None,
@@ -277,19 +399,20 @@ impl HybridRadixCache {
             lock_ref: 1,
             last_access: now,
             ckpt_id: None,
+            is_anchor: false,
             alive: true,
         });
-        self.roots.insert(num_loops, r);
+        self.roots.insert(cache_key, r);
         r
     }
 
-    fn new_node(&mut self, num_loops: usize, key: Vec<u32>, blocks: Vec<u32>, parent: NodeId, now: u64) -> NodeId {
+    fn new_node(&mut self, cache_key: u64, key: Vec<u32>, blocks: Vec<u32>, parent: NodeId, now: u64) -> NodeId {
         let uid = self.next_uid;
         self.next_uid += 1;
         let depth = self.nodes[parent].depth + key.len();
         self.alloc_node(RadixNode {
             uid,
-            num_loops,
+            cache_key,
             key,
             blocks,
             parent: Some(parent),
@@ -298,6 +421,7 @@ impl HybridRadixCache {
             lock_ref: 0,
             last_access: now,
             ckpt_id: None,
+            is_anchor: false,
             alive: true,
         })
     }
@@ -311,11 +435,11 @@ impl HybridRadixCache {
         let suffix_blocks = n.blocks.split_off(split_pages);
         let prefix_key = std::mem::replace(&mut n.key, suffix_key);
         let prefix_blocks = std::mem::replace(&mut n.blocks, suffix_blocks);
-        let (num_loops, lock_ref, last_access) = (n.num_loops, n.lock_ref, n.last_access);
+        let (cache_key, lock_ref, last_access) = (n.cache_key, n.lock_ref, n.last_access);
         let _ = now;
         let first_prefix = page(&prefix_key);
         let first_suffix = page(&n.key);
-        let mid = self.new_node(num_loops, prefix_key, prefix_blocks, parent, last_access);
+        let mid = self.new_node(cache_key, prefix_key, prefix_blocks, parent, last_access);
         self.nodes[mid].lock_ref = lock_ref;
         self.nodes[mid].last_access = last_access;
         {
@@ -371,20 +495,110 @@ impl HybridRadixCache {
 
     /// Deepest checkpointed node matching `prompt` (always leaving >= 1 token uncached);
     /// the returned node is pinned (`inc_lock`).
-    pub fn match_prefix(&mut self, prompt: &[u32], num_loops: usize) -> Option<PrefixMatch> {
+    pub fn match_prefix(&mut self, prompt: &[u32], cache_key: u64) -> Option<PrefixMatch> {
         let mut blocks = Vec::new();
-        let (node, matched_tokens) = self.match_prefix_into(prompt, num_loops, &mut blocks)?;
+        let (node, matched_tokens) = self.match_prefix_into(prompt, cache_key, &mut blocks)?;
         Some(PrefixMatch { node, blocks, matched_tokens })
     }
 
-    pub(super) fn match_prefix_into(&mut self, prompt: &[u32], num_loops: usize, blocks: &mut Vec<u32>) -> Option<(NodeId, usize)> {
+    /// `CatchUp` hybrid prefix match (`OpenReview #15833`): walks the Radix tree tracking BOTH the
+    /// deepest node with a live GDN checkpoint (`best_ckpt`) AND the deepest node matching QSA KV
+    /// pages (`deepest_kv`, even if its GDN checkpoint was evicted or never saved under tight
+    /// `gpu_ckpts=0` laptop budgets). Pins `kv_node` (`inc_lock`) and returns a [`CatchUpPlan`]
+    /// specifying the short GDN-only replay tail `[replay_start .. kv_tokens)`.
+    pub fn match_prefix_catchup(&mut self, prompt: &[u32], cache_key: u64, cfg: &CatchUpConfig) -> Option<CatchUpPlan> {
         let l = prompt.len();
         self.total_prompt_tokens += l as u64;
         let max_pages = l.saturating_sub(1) / BLOCK_SIZE;
         if max_pages == 0 {
             return None;
         }
-        let root = self.get_root(num_loops);
+        let root = self.get_root(cache_key);
+        let now = self.tick();
+        let mut cur = root;
+        let mut page_idx = 0;
+        let mut best_ckpt: Option<NodeId> = None;
+        let mut deepest_kv: Option<NodeId> = None;
+        while page_idx < max_pages {
+            let off = page_idx * BLOCK_SIZE;
+            let first: &Page = prompt[off..off + BLOCK_SIZE].try_into().expect("full page");
+            let Some(&child) = self.nodes[cur].children.get(first) else { break };
+            self.nodes[child].last_access = now;
+            let child_pages = self.nodes[child].blocks.len();
+            let limit = child_pages.min(max_pages - page_idx);
+            let mut m = 1;
+            while m < limit {
+                let p_off = (page_idx + m) * BLOCK_SIZE;
+                let e_off = m * BLOCK_SIZE;
+                if prompt[p_off..p_off + BLOCK_SIZE] != self.nodes[child].key[e_off..e_off + BLOCK_SIZE] {
+                    break;
+                }
+                m += 1;
+            }
+            page_idx += m;
+            if m == child_pages {
+                cur = child;
+                deepest_kv = Some(cur);
+                if self.nodes[cur].ckpt_id.is_some() && self.ckpts.has(self.nodes[cur].ckpt_id) {
+                    best_ckpt = Some(cur);
+                }
+            } else {
+                break;
+            }
+        }
+
+        let kv_node = deepest_kv?;
+        let kv_tokens = self.nodes[kv_node].depth;
+        let ckpt_tokens = best_ckpt.map_or(0, |n| self.nodes[n].depth);
+        let gap = kv_tokens.saturating_sub(ckpt_tokens);
+
+        // If CatchUp is disabled or gap < min_gap_tokens, fall back to exact checkpoint match.
+        if !cfg.enabled || gap < cfg.min_gap_tokens.max(1) {
+            let exact = best_ckpt?;
+            self.inc_lock(Some(exact));
+            let kv_blocks = self.collect_blocks(Some(exact));
+            let matched = self.nodes[exact].depth;
+            self.total_matches += 1;
+            self.total_matched_tokens += matched as u64;
+            return Some(CatchUpPlan {
+                ckpt_node: Some(exact),
+                ckpt_tokens: matched,
+                kv_node: exact,
+                kv_tokens: matched,
+                kv_blocks,
+                replay_start: matched,
+                replay_len: 0,
+            });
+        }
+
+        // CatchUp active: pin `kv_node` (which also protects ancestor `best_ckpt`), reuse all QSA KV
+        // blocks up to `kv_tokens`, and replay only the last `10%..=50%` of the gap through GDN layers `0..first_qsa`.
+        self.inc_lock(Some(kv_node));
+        let kv_blocks = self.collect_blocks(Some(kv_node));
+        let frac = f64::from(cfg.replay_fraction.clamp(0.10, 0.50));
+        let replay_len = ((gap as f64) * frac).ceil().clamp(1.0, gap as f64) as usize;
+        let replay_start = kv_tokens - replay_len;
+        self.total_matches += 1;
+        self.total_matched_tokens += kv_tokens as u64;
+        Some(CatchUpPlan {
+            ckpt_node: best_ckpt,
+            ckpt_tokens,
+            kv_node,
+            kv_tokens,
+            kv_blocks,
+            replay_start,
+            replay_len,
+        })
+    }
+
+    pub(super) fn match_prefix_into(&mut self, prompt: &[u32], cache_key: u64, blocks: &mut Vec<u32>) -> Option<(NodeId, usize)> {
+        let l = prompt.len();
+        self.total_prompt_tokens += l as u64;
+        let max_pages = l.saturating_sub(1) / BLOCK_SIZE;
+        if max_pages == 0 {
+            return None;
+        }
+        let root = self.get_root(cache_key);
         let now = self.tick();
         let mut cur = root;
         let mut page_idx = 0;
@@ -425,6 +639,27 @@ impl HybridRadixCache {
         Some((best, matched))
     }
 
+    /// Mark a radix node as a high-priority shared prefix anchor (e.g. system+tools boundary).
+    pub fn mark_anchor(&mut self, node: NodeId) {
+        if let Some(n) = self.nodes.get_mut(node)
+            && n.alive
+        {
+            n.is_anchor = true;
+        }
+    }
+
+    /// Drop an intermediate non-anchor linear node's recurrent checkpoint to avoid LRU thrashing during decode.
+    pub fn drop_node_checkpoint(&mut self, node: NodeId) {
+        let Some(n) = self.nodes.get(node) else { return };
+        if !n.alive || n.is_anchor || n.children.len() > 1 || n.lock_ref > 1 {
+            return;
+        }
+        let ckpt = n.ckpt_id;
+        if ckpt.is_some() {
+            self.ckpts.delete(&mut self.nodes, ckpt);
+        }
+    }
+
     /// Restore a matched node's checkpoint into `seq_slot`.
     pub fn restore_checkpoint<B: CkptBackend>(&mut self, node: NodeId, seq_slot: usize, be: &mut B) -> Result<bool> {
         let Some(id) = self.nodes[node].ckpt_id else { return Ok(false) };
@@ -437,14 +672,14 @@ impl HybridRadixCache {
         &mut self,
         tokens: &[u32],
         blocks: &[u32],
-        num_loops: usize,
+        cache_key: u64,
         seq_slot: usize,
         already_shared_blocks: usize,
         be: &mut B,
     ) -> Result<(Option<NodeId>, Vec<u32>, Vec<u32>)> {
         let mut canonical = Vec::new();
         let mut dup = Vec::new();
-        let node = self.insert_prefix_into(tokens, blocks, num_loops, seq_slot, already_shared_blocks, be, &mut canonical, &mut dup)?;
+        let node = self.insert_prefix_into(tokens, blocks, cache_key, seq_slot, already_shared_blocks, be, &mut canonical, &mut dup)?;
         Ok((node, canonical, dup))
     }
 
@@ -452,9 +687,24 @@ impl HybridRadixCache {
         &mut self,
         tokens: &[u32],
         blocks: &[u32],
-        num_loops: usize,
+        cache_key: u64,
         seq_slot: usize,
         already_shared_blocks: usize,
+        be: &mut B,
+        canonical: &mut Vec<u32>,
+        dup: &mut Vec<u32>,
+    ) -> Result<Option<NodeId>> {
+        self.insert_prefix_with_source_into(tokens, blocks, cache_key, seq_slot, already_shared_blocks, CkptSource::Live, be, canonical, dup)
+    }
+
+    pub(super) fn insert_prefix_with_source_into<B: CkptBackend>(
+        &mut self,
+        tokens: &[u32],
+        blocks: &[u32],
+        cache_key: u64,
+        seq_slot: usize,
+        already_shared_blocks: usize,
+        src: CkptSource,
         be: &mut B,
         canonical: &mut Vec<u32>,
         dup: &mut Vec<u32>,
@@ -465,7 +715,7 @@ impl HybridRadixCache {
         if n_pages == 0 {
             return Ok(None);
         }
-        let root = self.get_root(num_loops);
+        let root = self.get_root(cache_key);
         let now = self.tick();
         let mut cur = root;
         let mut page_idx = 0;
@@ -476,7 +726,7 @@ impl HybridRadixCache {
                 let rem_toks = tokens[off..n_pages * BLOCK_SIZE].to_vec();
                 let rem_blocks = blocks[page_idx..n_pages].to_vec();
                 let nb = rem_blocks.len();
-                let nn = self.new_node(num_loops, rem_toks, rem_blocks, cur, now);
+                let nn = self.new_node(cache_key, rem_toks, rem_blocks, cur, now);
                 self.nodes[cur].children.insert(*first, nn);
                 self.total_cached_blocks += nb;
                 cur = nn;
@@ -508,7 +758,7 @@ impl HybridRadixCache {
                 page_idx += child_pages;
             }
         }
-        self.ckpts.save(&mut self.nodes, cur, seq_slot, be)?;
+        self.ckpts.save(&mut self.nodes, cur, seq_slot, src, be)?;
         self.collect_blocks_into(Some(cur), canonical);
         debug_assert_eq!(canonical.len(), n_pages);
         Ok(Some(cur))
@@ -537,12 +787,12 @@ impl HybridRadixCache {
                 stack.extend(node.children.values().copied());
             } else if node.lock_ref == 0 {
                 let live = u8::from(self.ckpts.has(node.ckpt_id));
-                heap.push(Reverse((live, node.last_access, node.uid, n)));
+                heap.push(Reverse((u8::from(node.is_anchor), live, node.last_access, node.uid, n)));
             }
         }
         let start = freed.len();
         while freed.len() - start < num_blocks_needed {
-            let Some(Reverse((_, _, _, leaf))) = heap.pop() else { break };
+            let Some(Reverse((_, _, _, _, leaf))) = heap.pop() else { break };
             let ln = &self.nodes[leaf];
             if !ln.alive || ln.lock_ref > 0 || !ln.children.is_empty() || ln.parent.is_none() {
                 continue;
@@ -570,7 +820,7 @@ impl HybridRadixCache {
             self.free_nodes.push(leaf);
             let p = &self.nodes[parent];
             if p.parent.is_some() && p.children.is_empty() && p.lock_ref == 0 {
-                heap.push(Reverse((self.live(parent), p.last_access, p.uid, parent)));
+                heap.push(Reverse((u8::from(p.is_anchor), self.live(parent), p.last_access, p.uid, parent)));
             }
         }
         heap.clear();
@@ -581,11 +831,34 @@ impl HybridRadixCache {
     fn live(&self, n: NodeId) -> u8 {
         u8::from(self.nodes[n].ckpt_id.is_some() && self.ckpts.has(self.nodes[n].ckpt_id))
     }
+    /// Exact count of cached blocks belonging to unlocked subtrees that `evict_into` can reclaim.
+    pub fn evictable_blocks(&self) -> usize {
+        fn walk(nodes: &[RadixNode], n: NodeId) -> (bool, usize) {
+            let node = &nodes[n];
+            let mut all_unlocked = node.lock_ref == 0;
+            let mut count = 0usize;
+            for &child in node.children.values() {
+                let (c_unlocked, c_blocks) = walk(nodes, child);
+                all_unlocked &= c_unlocked;
+                count += c_blocks;
+            }
+            if all_unlocked && node.parent.is_some() {
+                count += node.blocks.len();
+            }
+            (all_unlocked, count)
+        }
+        let mut total = 0usize;
+        for &r in self.roots.values() {
+            for &child in self.nodes[r].children.values() {
+                total += walk(&self.nodes, child).1;
+            }
+        }
+        total
+    }
 
     pub fn clear(&mut self) -> Vec<u32> {
         self.evict(self.total_cached_blocks + 1)
     }
-
     pub fn stats(&self) -> Value {
         let mut node_count = 0;
         let mut pinned = 0;

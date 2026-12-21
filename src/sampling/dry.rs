@@ -12,6 +12,8 @@ pub struct DryConfig {
     pub allowed_length: usize,
     pub penalty_last_n: usize,
     pub breakers: HashSet<u32>,
+    /// Sequence breakers used inside `<think>` (omits `\n` so multi-line reasoning loops don't escape DRY).
+    pub think_breakers: HashSet<u32>,
 }
 
 impl Default for DryConfig {
@@ -28,6 +30,7 @@ impl DryConfig {
             allowed_length: params.dry_allowed_length,
             penalty_last_n: params.dry_penalty_last_n,
             breakers: specials.dry_breakers.clone(),
+            think_breakers: specials.think_dry_breakers.clone(),
         }
     }
 }
@@ -83,7 +86,7 @@ pub fn compute_dry_penalties(
         if cfg.penalty_last_n > 0 && recent.len() > cfg.penalty_last_n { &recent[recent.len() - cfg.penalty_last_n..] } else { recent };
     let n = win.len();
     // Starting at index `i <= n - 2`, maximum possible suffix match length is `i + 1 <= n - 1`.
-    if n < 2 || n - 1 < cfg.allowed_length || cfg.allowed_length > 20 {
+    if n < 2 || n - 1 < cfg.allowed_length || cfg.allowed_length == 0 || cfg.allowed_length > 64 {
         return;
     }
     let fast_breakers = FastBreakers::new(breakers);
@@ -93,8 +96,10 @@ pub fn compute_dry_penalties(
     }
     // Every extension compares against the same trailing suffix. A breaker in
     // that suffix limits ALL candidates, so check it once instead of inside
-    // every prior-occurrence scan.
-    let suffix_len = (1..n.min(20)).find(|&s| fast_breakers.contains(win[n - 1 - s])).unwrap_or(n.min(20));
+    // every prior-occurrence scan. Cap scan length relative to allowed_length
+    // so allowed_length > 20 works without unbounded O(n^2) matching.
+    let max_scan = n.min((cfg.allowed_length + 12).clamp(20, 64));
+    let suffix_len = (1..max_scan).find(|&s| fast_breakers.contains(win[n - 1 - s])).unwrap_or(max_scan);
     if suffix_len < cfg.allowed_length {
         return;
     }
@@ -175,5 +180,18 @@ mod tests {
         compute_dry_penalties(&seq, &cfg, &HashSet::new(), &mut scratch, &mut out);
         // match_len caps at 20, exp = (20 - 2).min(12) = 12 => 0.5 * 2^12 = 2048.0.
         assert_eq!(out, vec![(99, 0.5 * 2.0f32.powi(12))]);
+    }
+
+    #[test]
+    fn dry_supports_allowed_length_above_20() {
+        let cfg = DryConfig { multiplier: 0.5, base: 2.0, allowed_length: 24, penalty_last_n: 256, ..Default::default() };
+        let mut seq: Vec<u32> = (1..=25).collect();
+        seq.push(999);
+        seq.extend(1..=25);
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        compute_dry_penalties(&seq, &cfg, &HashSet::new(), &mut scratch, &mut out);
+        // 25-token match with allowed_length=24 -> exp=1 -> 0.5 * 2^1 = 1.0.
+        assert_eq!(out, vec![(999, 1.0)]);
     }
 }

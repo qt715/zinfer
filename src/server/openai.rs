@@ -1,7 +1,7 @@
 //! OpenAI compatibility: Qwen4 tool calls, reasoning deltas, request extras and timings.
 
 use self::pyjson::{dumps, py_str, py_strip};
-use crate::model::arch::{HUA35B_MAX_LOOPS, HaltMode, MAX_LOOPS_LIMIT, SpecMode};
+use crate::model::arch::{HUA35B_MAX_LOOPS, HaltMode, MAX_LOOPS_LIMIT, QWEN4_DEFAULT_MAX_POSITION_EMBEDDINGS, SpecMode};
 use base64::Engine;
 use rand::Rng;
 use serde_json::{Map, Value, json};
@@ -27,7 +27,25 @@ pub struct ExtraBody {
     pub tau_p1: Option<f32>,
     pub tau_p2: Option<f32>,
     pub loop_cd_omega: Option<f32>,
+    pub phase_latch_warmup: Option<usize>,
+    pub phase_latch_hard: Option<usize>,
+    pub clipboard_refs: Vec<String>,
+    pub clipboard_space_id: Option<String>,
+    pub clipboard_query: Option<String>,
+    pub clipboard_top_k: Option<usize>,
+    pub export_latent_scratchpad: Option<bool>,
+    /// P2 latent scratchpad mode (`"pure"` enforces zero-`<think>` / `thinking_tokens == 0`, `"hybrid"`, or `"off"`).
+    pub latent_scratchpad_mode: Option<String>,
+    /// Explicit per-request latent reasoning step budget (`0..=64`; `0` forces zero latent steps for LCU ablation).
+    pub latent_steps: Option<usize>,
+    /// LCU (`arXiv:2612.28783`) causal ablation: zero/disable latent conditioning for this request.
+    pub zero_latent_conditioning: Option<bool>,
+    /// LCU causal ablation: donor latent embeddings (base64 `ZLC1`, `LatentScratchpadWire` object, or float array).
+    pub inject_latent_scratchpad_embeddings: Option<Value>,
+    /// Optional donor identifier logged alongside shuffled latent ablation requests.
+    pub shuffled_latent_donor_id: Option<String>,
 }
+
 
 pub fn parse_extra_body(req: &Value) -> Result<ExtraBody, String> {
     let extra = req.get("extra_body").filter(|v| !v.is_null());
@@ -44,14 +62,238 @@ pub fn parse_extra_body(req: &Value) -> Result<ExtraBody, String> {
         })
         .transpose()?;
     let halt_mode = get("halt_mode")
-        .map(|v| v.as_str().and_then(HaltMode::parse).ok_or_else(|| "halt_mode must be off, soft, early_exit, syndrome or auto".to_string()))
+        .map(|v| v.as_str().and_then(HaltMode::parse).ok_or_else(|| "halt_mode must be off, soft, early_exit, syndrome, auto, phase_latch or entropy_probe".to_string()))
         .transpose()?;
     let spec_mode = get("spec_mode")
-        .map(|v| v.as_str().and_then(SpecMode::parse).ok_or_else(|| "spec_mode must be off, mtp or loopmax".to_string()))
+        .map(|v| v.as_str().and_then(SpecMode::parse).ok_or_else(|| "spec_mode must be off, mtp, mtp_k4, mtp_k5, mtp_k6, mtp_adaptive, amtp, loopmax, dflash2, treespark or dflash2_tree".to_string()))
         .transpose()?;
     let tau = |key| get(key).map(|v| v.as_f64().map(|x| x as f32).filter(|x| x.is_finite())
         .ok_or_else(|| format!("{key} must be a finite number"))).transpose();
-    Ok(ExtraBody { num_loops, halt_mode, spec_mode, tau_p1: tau("tau_p1")?, tau_p2: tau("tau_p2")?, loop_cd_omega: tau("loop_cd_omega")? })
+    let latch_int = |key| get(key).map(|v| v.as_u64().filter(|&n| n <= QWEN4_DEFAULT_MAX_POSITION_EMBEDDINGS as u64).map(|n| n as usize)
+        .ok_or_else(|| format!("{key} must be an integer in 0..={QWEN4_DEFAULT_MAX_POSITION_EMBEDDINGS}"))).transpose();
+    let clipboard_refs = match get("clipboard_refs") {
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| "clipboard_refs must be an array of clipboard ids".to_string())?
+            .iter()
+            .map(|x| x.as_str().filter(|s| !s.is_empty()).map(String::from).ok_or_else(|| "clipboard_refs entries must be non-empty strings".to_string()))
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
+    let clipboard_space_id = get("clipboard_space_id")
+        .map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from).ok_or_else(|| "clipboard_space_id must be a non-empty string".to_string()))
+        .transpose()?;
+    let clipboard_query = get("clipboard_query")
+        .map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from).ok_or_else(|| "clipboard_query must be a non-empty string".to_string()))
+        .transpose()?;
+    let clipboard_top_k = get("clipboard_top_k")
+        .map(|v| v.as_u64().filter(|&n| (1..=32).contains(&n)).map(|n| n as usize).ok_or_else(|| "clipboard_top_k must be an integer in 1..=32".to_string()))
+        .transpose()?;
+    let export_latent_scratchpad = get("export_latent_scratchpad")
+        .or_else(|| get("return_latent_scratchpad"))
+        .map(|v| v.as_bool().ok_or_else(|| "export_latent_scratchpad must be a boolean".to_string()))
+        .transpose()?;
+    let latent_scratchpad_mode = get("latent_scratchpad_mode")
+        .or_else(|| get("latent_mode"))
+        .map(|v| {
+            let s = v
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .ok_or_else(|| "latent_scratchpad_mode must be \"pure\", \"hybrid\", \"adaptive\", or \"off\"".to_string())?;
+            match s.as_str() {
+                "pure" | "hybrid" | "adaptive" | "off" => Ok(s),
+                _ => Err("latent_scratchpad_mode must be \"pure\", \"hybrid\", \"adaptive\", or \"off\"".to_string()),
+            }
+        })
+        .transpose()?;
+    let latent_steps = get("latent_steps")
+        .map(|v| {
+            v.as_u64()
+                .filter(|&n| n <= 64)
+                .map(|n| n as usize)
+                .ok_or_else(|| "latent_steps must be an integer in 0..=64".to_string())
+        })
+        .transpose()?;
+    let zero_latent_conditioning = get("zero_latent_conditioning")
+        .map(|v| v.as_bool().ok_or_else(|| "zero_latent_conditioning must be a boolean".to_string()))
+        .transpose()?;
+    let inject_latent_scratchpad_embeddings = get("inject_latent_scratchpad_embeddings").cloned();
+    let shuffled_latent_donor_id = get("shuffled_latent_donor_id")
+        .map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from).ok_or_else(|| "shuffled_latent_donor_id must be a non-empty string".to_string()))
+        .transpose()?;
+    Ok(ExtraBody {
+        num_loops,
+        halt_mode,
+        spec_mode,
+        tau_p1: tau("tau_p1")?,
+        tau_p2: tau("tau_p2")?,
+        loop_cd_omega: tau("loop_cd_omega")?,
+        phase_latch_warmup: latch_int("phase_latch_warmup")?,
+        phase_latch_hard: latch_int("phase_latch_hard")?,
+        clipboard_refs,
+        clipboard_space_id,
+        clipboard_query,
+        clipboard_top_k,
+        export_latent_scratchpad,
+        latent_scratchpad_mode,
+        latent_steps,
+        zero_latent_conditioning,
+        inject_latent_scratchpad_embeddings,
+        shuffled_latent_donor_id,
+    })
+}
+
+/// Parse LCU (`arXiv:2612.28783`) donor latent embeddings from:
+/// - Base64-encoded `ZLC1` bytes (`q4rht`, `int8`, `bf16`, or raw LE `f32`),
+/// - A `LatentScratchpadWire` JSON object (or object with `"latent_scratchpad_embeddings"`),
+/// - A 1D `[f32, ...]` or 2D `[[f32, ...], ...]` JSON float array.
+/// Returns `(dim, per_step_vectors)`.
+pub fn parse_injected_latent_embeddings(
+    raw: &Value,
+    expected_dim: Option<usize>,
+) -> Result<(usize, Vec<Vec<f32>>), String> {
+    use crate::model::clipboard::{ClipboardFormat, DEFAULT_CONCEPT_DIM, LatentScratchpadWire, decode_slots};
+    match raw {
+        Value::String(b64) => {
+            let trimmed = b64.trim();
+            if trimmed.is_empty() {
+                return Err("inject_latent_scratchpad_embeddings string is empty".into());
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(trimmed)
+                .map_err(|e| format!("invalid base64 in inject_latent_scratchpad_embeddings: {e}"))?;
+            if bytes.is_empty() {
+                return Err("decoded inject_latent_scratchpad_embeddings is empty".into());
+            }
+            let mut dims = Vec::new();
+            if let Some(d) = expected_dim.filter(|&d| d > 0) {
+                dims.push(d);
+            }
+            for d in [DEFAULT_CONCEPT_DIM, 256, 1024, 128, 64, 2048] {
+                if !dims.contains(&d) {
+                    dims.push(d);
+                }
+            }
+            for &dim in &dims {
+                for fmt in [ClipboardFormat::Q4rht, ClipboardFormat::Int8, ClipboardFormat::Bf16] {
+                    if let Ok(stride) = fmt.slot_bytes(dim)
+                        && stride > 0
+                        && bytes.len().is_multiple_of(stride)
+                    {
+                        let n_slots = bytes.len() / stride;
+                        if n_slots > 0 && let Ok(flat) = decode_slots(&bytes, dim, n_slots, fmt) {
+                            let vecs = flat.chunks_exact(dim).map(|c| c.to_vec()).collect();
+                            return Ok((dim, vecs));
+                        }
+                    }
+                }
+            }
+            let fallback_dim = expected_dim.unwrap_or(DEFAULT_CONCEPT_DIM);
+            if bytes.len() >= 4 && bytes.len().is_multiple_of(4) {
+                let floats: Vec<f32> = bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let dim = if fallback_dim > 0 && floats.len().is_multiple_of(fallback_dim) {
+                    fallback_dim
+                } else {
+                    floats.len()
+                };
+                let vecs = floats.chunks_exact(dim).map(|c| c.to_vec()).collect();
+                return Ok((dim, vecs));
+            }
+            Err(format!("cannot decode inject_latent_scratchpad_embeddings ({} bytes)", bytes.len()))
+        }
+        Value::Object(obj) => {
+            if obj.contains_key("version") && obj.contains_key("dim") {
+                let wire: LatentScratchpadWire = serde_json::from_value(raw.clone())
+                    .map_err(|e| format!("invalid LatentScratchpadWire in inject_latent_scratchpad_embeddings: {e}"))?;
+                let entry = wire
+                    .decode_stateless("lcu_donor")
+                    .map_err(|e| format!("invalid wire payload in inject_latent_scratchpad_embeddings: {e}"))?;
+                let flat = decode_slots(&entry.data, entry.dim, entry.n_slots, entry.fmt)
+                    .map_err(|e| format!("failed decoding donor scratchpad slots: {e}"))?;
+                let vecs = flat.chunks_exact(entry.dim).map(|c| c.to_vec()).collect();
+                return Ok((entry.dim, vecs));
+            }
+            if let Some(inner) = obj.get("latent_scratchpad_embeddings") {
+                let dim = obj.get("dim").and_then(Value::as_u64).map(|d| d as usize).or(expected_dim);
+                return parse_injected_latent_embeddings(inner, dim);
+            }
+            Err("inject_latent_scratchpad_embeddings object must be a LatentScratchpadWire or contain latent_scratchpad_embeddings".into())
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Err("inject_latent_scratchpad_embeddings array is empty".into());
+            }
+            if arr[0].is_array() {
+                let mut vecs = Vec::with_capacity(arr.len());
+                let mut dim = 0usize;
+                for (i, row) in arr.iter().enumerate() {
+                    let r = row
+                        .as_array()
+                        .ok_or_else(|| format!("inject_latent_scratchpad_embeddings[{i}] must be a float array"))?;
+                    if r.is_empty() {
+                        return Err(format!("inject_latent_scratchpad_embeddings[{i}] is empty"));
+                    }
+                    if dim == 0 {
+                        dim = r.len();
+                    } else if r.len() != dim {
+                        return Err(format!(
+                            "inject_latent_scratchpad_embeddings[{i}] length {} != expected {dim}",
+                            r.len()
+                        ));
+                    }
+                    let v: Vec<f32> = r
+                        .iter()
+                        .map(|x| x.as_f64().map(|f| f as f32).filter(|f| f.is_finite()).ok_or_else(|| "non-finite latent value".to_string()))
+                        .collect::<Result<_, _>>()?;
+                    vecs.push(v);
+                }
+                return Ok((dim, vecs));
+            }
+            let flat: Vec<f32> = arr
+                .iter()
+                .map(|x| x.as_f64().map(|f| f as f32).filter(|f| f.is_finite()).ok_or_else(|| "non-finite latent value".to_string()))
+                .collect::<Result<_, _>>()?;
+            let dim = match expected_dim {
+                Some(d) if d > 0 && flat.len().is_multiple_of(d) => d,
+                _ => flat.len(),
+            };
+            let vecs = flat.chunks_exact(dim).map(|c| c.to_vec()).collect();
+            Ok((dim, vecs))
+        }
+        _ => Err("inject_latent_scratchpad_embeddings must be a base64 string, LatentScratchpadWire object, or float array".into()),
+    }
+}
+
+/// Extract and validate portable `ZLC1` `latent_scratchpad` attachments from incoming `messages[]`
+/// in chronological turn order for zero-`<think>` multi-turn latent replay.
+pub fn extract_message_latent_scratchpads(
+    raw: &[Value],
+) -> Result<Vec<(usize, crate::model::clipboard::LatentScratchpadWire)>, String> {
+    let mut out = Vec::new();
+    for (idx, msg) in raw.iter().enumerate() {
+        let Some(sp_val) = msg.get("latent_scratchpad").filter(|v| !v.is_null()) else {
+            continue;
+        };
+        if !sp_val.is_object() {
+            return Err(format!("messages[{idx}].latent_scratchpad must be an object"));
+        }
+        let wire: crate::model::clipboard::LatentScratchpadWire = serde_json::from_value(sp_val.clone())
+            .map_err(|e| format!("invalid messages[{idx}].latent_scratchpad: {e}"))?;
+        if wire.version != crate::model::clipboard::SCRATCHPAD_WIRE_VERSION {
+            return Err(format!(
+                "messages[{idx}].latent_scratchpad has unsupported version {:?}",
+                wire.version
+            ));
+        }
+        if wire.slots_exported == 0 {
+            return Err(format!("messages[{idx}].latent_scratchpad.slots_exported must be > 0"));
+        }
+        out.push((idx, wire));
+    }
+    Ok(out)
 }
 
 /// Explicit loops > reasoning effort > model alias > configured default.
@@ -173,7 +415,12 @@ fn parse_xml_function(raw: &str) -> Option<(String, Map<String, Value>)> {
         if !is_raw(&k) && matches!(py_strip(v), "None" | "null") {
             continue;
         }
-        let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.to_string()));
+        let keep_string = matches!(k.as_str(), "content" | "old_string" | "new_string");
+        let val = if keep_string {
+            Value::String(v.to_string())
+        } else {
+            serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.to_string()))
+        };
         if val.is_null() && !is_raw(&k) {
             continue;
         }
@@ -263,6 +510,26 @@ pub fn split_think_and_content(text: &str) -> (String, String) {
     (String::new(), py_strip(&text).to_string())
 }
 
+/// Split completion text into `(reasoning_content, content)` while respecting whether
+/// thinking blocks are allowed for this request.
+///
+/// When `allow_think_split == false` (e.g. `enable_thinking=false` or non-escalated
+/// `pure_latent` mode), literal subword `</think>` occurrences are never allowed to
+/// hijack visible text into `reasoning_content`.
+pub fn split_response_text(text: &str, starts_in_think: bool, allow_think_split: bool) -> (String, String) {
+    if !allow_think_split {
+        let cleaned = strip_special_stops(text);
+        return (String::new(), py_strip(&cleaned).to_string());
+    }
+    if starts_in_think && !text.contains("</think>") && !text.contains("<tool_call>") {
+        (text.trim().to_string(), String::new())
+    } else if starts_in_think && !text.starts_with("<think>") {
+        split_think_and_content(&format!("<think>{text}"))
+    } else {
+        split_think_and_content(text)
+    }
+}
+
 /// One OpenAI streaming `delta`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Delta {
@@ -294,6 +561,7 @@ impl Delta {
 pub struct ThinkAndToolStreamParser {
     pub in_think: bool,
     pub in_tool: bool,
+    pub suppress_think_split: bool,
     buf: String,
     tool_buf: String,
     trim_newlines: bool,
@@ -302,7 +570,15 @@ pub struct ThinkAndToolStreamParser {
 
 impl ThinkAndToolStreamParser {
     pub fn new(starts_in_think: bool) -> Self {
-        Self { in_think: starts_in_think, ..Default::default() }
+        Self::new_with_think_split(starts_in_think, true)
+    }
+
+    pub fn new_with_think_split(starts_in_think: bool, allow_think_split: bool) -> Self {
+        Self {
+            in_think: allow_think_split && starts_in_think,
+            suppress_think_split: !allow_think_split,
+            ..Default::default()
+        }
     }
 
     fn emit_tool_call(&mut self, out: &mut Vec<Delta>) {
@@ -344,6 +620,8 @@ impl ThinkAndToolStreamParser {
                 &["</tool_call>", "<|im_end|>", "<|endoftext|>"]
             } else if self.in_think {
                 &["<think>", "</think>", "<tool_call>", "<|im_end|>", "<|endoftext|>"]
+            } else if self.suppress_think_split {
+                &["<tool_call>", "<function=", "<|im_end|>", "<|endoftext|>"]
             } else {
                 &["<think>", "</think>", "<tool_call>", "<function=", "<|im_end|>", "<|endoftext|>"]
             };
@@ -427,16 +705,25 @@ pub fn format_timings(
     })
 }
 
-/// Result of `extract_multimodal_messages` at the text level (no vision/audio encoders natively).
+/// Result of `extract_multimodal_messages`, preserving decoded media payloads or loopback `file://`
+/// paths for the multimodal encoder backend (`--mm-sidecar-url` or `--native-mm`).
 pub struct ExtractedMessages {
     pub messages: Vec<Value>,
+    pub media: Vec<crate::model::mm::MediaItem>,
     pub vision_frames: usize,
     pub audio_chunks: usize,
 }
 
-fn decode_data_url(url: &str) -> Option<Vec<u8>> {
-    let (_, b64) = url.strip_prefix("data:")?.split_once(',')?;
-    base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()
+fn decode_data_url_with_mime(url: &str) -> Option<(String, Vec<u8>)> {
+    let (meta, b64) = url.strip_prefix("data:")?.split_once(',')?;
+    let mime = meta.split(';').next().unwrap_or("application/octet-stream").to_string();
+    let data = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    Some((mime, data))
+}
+
+fn extract_local_file_path(url: &str) -> Option<String> {
+    let path = url.strip_prefix("file://")?;
+    if path.is_empty() { None } else { Some(path.to_string()) }
 }
 
 /// Normalise tool-call `arguments` (JSON string -> dict without nulls) like `extract_multimodal_messages`.
@@ -472,11 +759,11 @@ fn normalize_tool_calls(tcs: &[Value]) -> Vec<Value> {
 
 const AUDIO_MARKER: &str = "<|audio_start|><|audio_pad|><|audio_end|>";
 
-/// Port of `extract_multimodal_messages` (media are validated/decoded but only their prompt
-/// markers survive: the native daemon has no vision/audio towers, matching the Python engine
-/// when `warp_vision`/`warp_audio_omni` fail to load).
+/// Extract OpenAI multimodal content parts (`image_url`, `video_url`, `input_audio`, etc.) into
+/// chat-template markers plus ordered `MediaItem` payloads for multimodal encoding.
 pub fn extract_multimodal_messages(raw: &[Value]) -> ExtractedMessages {
     let mut msgs = Vec::with_capacity(raw.len());
+    let mut media: Vec<crate::model::mm::MediaItem> = Vec::new();
     let (mut n_vis, mut n_aud) = (0usize, 0usize);
     for msg in raw {
         let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
@@ -534,14 +821,26 @@ pub fn extract_multimodal_messages(raw: &[Value]) -> ExtractedMessages {
                                 Some(Value::String(s)) => s.clone(),
                                 _ => obj.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string(),
                             };
-                            if url.starts_with("data:") {
-                                if decode_data_url(&url).is_some() {
-                                    n_vis += 1;
-                                    parts.push(json!({"type": "image"}));
-                                    has_vision = true;
-                                } else {
-                                    push_text(&mut parts, &mut text_only, "[vision_image_decode_failed]".into());
-                                }
+                            if let Some((mime, data)) = decode_data_url_with_mime(&url)
+                                && !data.is_empty()
+                            {
+                                n_vis += 1;
+                                media.push(crate::model::mm::MediaItem {
+                                    kind: crate::model::mm::MediaKind::Image,
+                                    source: crate::model::mm::MediaSource::Bytes { mime, data },
+                                });
+                                parts.push(json!({"type": "image"}));
+                                has_vision = true;
+                            } else if let Some(path) = extract_local_file_path(&url) {
+                                n_vis += 1;
+                                media.push(crate::model::mm::MediaItem {
+                                    kind: crate::model::mm::MediaKind::Image,
+                                    source: crate::model::mm::MediaSource::LocalPath { path },
+                                });
+                                parts.push(json!({"type": "image"}));
+                                has_vision = true;
+                            } else if url.starts_with("data:") {
+                                push_text(&mut parts, &mut text_only, "[vision_image_decode_failed]".into());
                             } else {
                                 push_text(&mut parts, &mut text_only, "[vision_image_attached]".into());
                             }
@@ -558,16 +857,31 @@ pub fn extract_multimodal_messages(raw: &[Value]) -> ExtractedMessages {
                                     .unwrap_or_default(),
                                 _ => obj.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string(),
                             };
-                            let ok = if url.starts_with("data:") {
-                                decode_data_url(&url).is_some_and(|b| !b.is_empty())
+                            let source = if let Some((mime, data)) = decode_data_url_with_mime(&url)
+                                && !data.is_empty()
+                            {
+                                Some(crate::model::mm::MediaSource::Bytes { mime, data })
+                            } else if let Some(path) = extract_local_file_path(&url) {
+                                Some(crate::model::mm::MediaSource::LocalPath { path })
                             } else if !url.is_empty() && !url.starts_with("http") {
-                                base64::engine::general_purpose::STANDARD.decode(url.trim()).is_ok_and(|b| !b.is_empty())
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(url.trim())
+                                    .ok()
+                                    .filter(|b| !b.is_empty())
+                                    .map(|data| crate::model::mm::MediaSource::Bytes {
+                                        mime: "video/mp4".into(),
+                                        data,
+                                    })
                             } else {
-                                false
+                                None
                             };
-                            if ok {
+                            if let Some(src) = source {
                                 n_vis += 1;
-                                parts.push(json!({"type": "image"}));
+                                media.push(crate::model::mm::MediaItem {
+                                    kind: crate::model::mm::MediaKind::Video,
+                                    source: src,
+                                });
+                                parts.push(json!({"type": "video"}));
                                 has_vision = true;
                             } else {
                                 push_text(&mut parts, &mut text_only, "[video_decode_failed]".into());
@@ -576,20 +890,36 @@ pub fn extract_multimodal_messages(raw: &[Value]) -> ExtractedMessages {
                         "input_audio" | "audio" | "audio_url" => {
                             let aud = obj.get("input_audio").and_then(|a| a.as_object()).unwrap_or(obj);
                             let b64 = aud.get("data").map(py_str).unwrap_or_default();
+                            let fmt = aud.get("format").map(py_str).filter(|s| !s.is_empty()).unwrap_or_else(|| "wav".into());
                             let url = aud
                                 .get("url")
                                 .map(py_str)
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| obj.get("audio_url").and_then(|a| a.get("url")).map(py_str).unwrap_or_default());
-                            let decoded = if !b64.is_empty() {
-                                base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()
-                            } else if url.starts_with("data:") {
-                                decode_data_url(&url)
+                            let source = if !b64.is_empty() {
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(b64.trim())
+                                    .ok()
+                                    .filter(|b| !b.is_empty())
+                                    .map(|data| crate::model::mm::MediaSource::Bytes {
+                                        mime: format!("audio/{fmt}"),
+                                        data,
+                                    })
+                            } else if let Some((mime, data)) = decode_data_url_with_mime(&url)
+                                && !data.is_empty()
+                            {
+                                Some(crate::model::mm::MediaSource::Bytes { mime, data })
+                            } else if let Some(path) = extract_local_file_path(&url) {
+                                Some(crate::model::mm::MediaSource::LocalPath { path })
                             } else {
                                 None
                             };
-                            if decoded.is_some_and(|b| !b.is_empty()) {
+                            if let Some(src) = source {
                                 n_aud += 1;
+                                media.push(crate::model::mm::MediaItem {
+                                    kind: crate::model::mm::MediaKind::Audio,
+                                    source: src,
+                                });
                             }
                             push_text(&mut parts, &mut text_only, AUDIO_MARKER.into());
                         }
@@ -604,7 +934,7 @@ pub fn extract_multimodal_messages(raw: &[Value]) -> ExtractedMessages {
         }
         msgs.push(Value::Object(entry));
     }
-    ExtractedMessages { messages: msgs, vision_frames: n_vis, audio_chunks: n_aud }
+    ExtractedMessages { messages: msgs, media, vision_frames: n_vis, audio_chunks: n_aud }
 }
 
 pub(super) mod pyjson {
